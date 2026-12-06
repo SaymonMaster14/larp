@@ -268,13 +268,21 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match FEED.try_lock() {
+    let mut released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
-        Err(_) => return,
+        Err(_) => Vec::new(),
     };
+    if crate::perf_flags::opt_heapfeed_fast() {
+        for s in &SHARDS_ARRAY {
+            if let Ok(mut shard) = s.0.try_lock() {
+                released.extend(shard.staging.trim(finished, now));
+            }
+        }
+    }
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
     }
+    drop(released);
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
