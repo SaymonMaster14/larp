@@ -764,6 +764,69 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     }
 }
 
+/// The least free physical RAM, in MiB, for making new host copies
+/// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// Ported from Kelvaroq's 0091 host RAM floor: a run there died
+/// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
+/// 147 MB of RAM resident — commit charge is not the resource that ran
+/// out.
+fn host_ram_floor_mb() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
+}
+
+/// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
+/// (default 768, junk reads as the default).
+fn host_ram_floor_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(768)
+        .min(1 << 26)
+}
+
+/// Whether new host copies may be made with `avail` bytes of free
+/// physical RAM: always when the floor is off or RAM could not be asked
+/// (an unanswerable host counts as room, as in Kelvaroq's gate).
+fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
+    floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
+}
+
+/// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
+/// run's floor and the RAM available at this moment. Consulted only
+/// where a copy is *optional* (a card-side shadow copy): paths that
+/// return host memory (uploads) are never gated on it.
+pub(crate) fn host_ram_ok() -> bool {
+    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
+}
+
+#[cfg(test)]
+mod host_ram_floor_tests {
+    use super::*;
+
+    #[test]
+    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
+        assert_eq!(host_ram_floor_from(None), 768);
+        assert_eq!(host_ram_floor_from(Some("512")), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
+        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+    }
+
+    #[test]
+    fn the_measured_death_state_is_not_room() {
+        // 147 MiB resident free with a 768 MiB floor: no new host copies.
+        assert!(!host_ram_ok_for(Some(147 << 20), 768));
+        assert!(host_ram_ok_for(Some(768 << 20), 768));
+        assert!(!host_ram_ok_for(Some((768 << 20) - (1 << 20)), 768));
+    }
+
+    #[test]
+    fn unknown_ram_and_a_zero_floor_count_as_room() {
+        assert!(host_ram_ok_for(None, 768));
+        assert!(host_ram_ok_for(Some(0), 0));
+        assert!(host_ram_ok_for(None, 0));
+    }
+}
+
 /// How many references are held on a host object (its COM count): ours
 /// all, since the host's views and commands hold none. A buffer or texture
 /// with one is held by its owner alone: no descriptor slot keeps it
@@ -799,6 +862,9 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    let finished = finished();
+    crate::shadow::trim_uploads(finished, now);
+    crate::heapfeed::trim_uploads(finished, now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2171,6 +2237,12 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
+                        if let Some(ref d) = desc {
+                            crate::mfg::set_device_adapter(d.AdapterLuid);
+                        } else {
+                            // SAFETY: live D3D12 device.
+                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
+                        }
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
@@ -2207,6 +2279,8 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
+    // SAFETY: live D3D12 device.
+    crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
 }
 
@@ -2703,8 +2777,25 @@ fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
+    let slices = u32::from(of.DepthOrArraySize);
+    let mips = u32::from(of.MipLevels);
+    if slices == 0 || mips == 0 {
+        return;
+    }
+    // Bind invariant descriptor heap, root signature, PSO and topology once
+    // before the (slice, mip) loop instead of re-binding on every subresource.
+    // SAFETY: an open list; the pass's heap, root signature and pipeline live
+    // for the process.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+        );
+    }
+    for slice in 0..slices {
+        for mip in 0..mips {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -2746,9 +2837,6 @@ fn record_plane_pass(
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -2765,9 +2853,6 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
@@ -2837,23 +2922,10 @@ fn record_twin_copy(
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
-    let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
-    // SAFETY: a plain query writing `planes` footprints.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &of,
-            planes,
-            planes,
-            0,
-            Some(rows.as_mut_ptr()),
-            None,
-            None,
-            None,
-        );
+    let rows = &twin.through_rows;
+    let planes = rows.len() as u32;
+    if planes == 0 {
+        return;
     }
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
@@ -4307,6 +4379,33 @@ mod release_range_tests {
         assert!(matches!(merged, Cow::Owned(_)));
         assert_eq!(&*merged, &[(4, 8), (12, 16), (20, 24)]);
         assert_eq!(duplicates, [(4, 8)]);
+    }
+}
+
+#[cfg(test)]
+mod nvidia_blackwell_tests {
+    use super::is_nvidia_blackwell_description;
+
+    #[test]
+    fn is_nvidia_blackwell_description_distinguishes_blackwell_from_ada_and_ampere() {
+        for blackwell in [
+            "NVIDIA GeForce RTX 5060 Laptop GPU",
+            "NVIDIA GeForce RTX 5070 Ti",
+            "NVIDIA GeForce RTX 5080",
+            "NVIDIA GeForce RTX 5090",
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        ] {
+            assert!(is_nvidia_blackwell_description(blackwell), "{blackwell}");
+        }
+        for other in [
+            "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "NVIDIA GeForce RTX 4060 Ti",
+            "NVIDIA GeForce RTX 3070 Ti",
+            "Quadro RTX 5000",
+            "NVIDIA RTX 5000 Ada Generation",
+        ] {
+            assert!(!is_nvidia_blackwell_description(other), "{other}");
+        }
     }
 }
 
@@ -14373,42 +14472,32 @@ impl Host {
             let force_tearing = no_tearing_env
                 .as_deref()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
-            // Only disable ALLOW_TEARING automatically for oversized swap chains on
-            // high-refresh (>= 144 Hz) DSC displays (e.g. 3840x2160 on 2560x1440@240Hz)
-            // to prevent No Signal on Alt+Enter. Standard 60-120 Hz monitors keep
-            // ALLOW_TEARING so supersampled 1080p on 900p/768p does not fall back to
-            // DWM Composed Flip + VSync lag.
+            // Disable ALLOW_TEARING automatically when the swap chain exceeds the
+            // monitor's physical resolution (prevents No Signal on Alt+Enter on DSC
+            // displays and avoids tearing on 60 Hz non-VRR monitors using supersampled
+            // swap chains; DWM Mailbox with 3 buffers stays non-blocking and tear-free).
+            // Opt back into tearing with LARP_NO_TEARING=0.
             let oversized = {
-                use windows::Win32::Graphics::Gdi::{
-                    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
-                    MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
-                };
-                let mut mi = MONITORINFOEXW::default();
-                mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-                if GetMonitorInfoW(
-                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                    std::ptr::addr_of_mut!(mi.monitorInfo),
-                )
-                .as_bool()
-                {
-                    let mut dm = DEVMODEW {
-                        dmSize: size_of::<DEVMODEW>() as u16,
-                        ..Default::default()
-                    };
-                    let (mw, mh, hz) = if EnumDisplaySettingsW(
-                        windows::core::PCWSTR(mi.szDevice.as_ptr()),
-                        ENUM_CURRENT_SETTINGS,
-                        &mut dm,
-                    )
-                    .as_bool()
-                    {
-                        (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency)
-                    } else {
-                        let w = (mi.monitorInfo.rcMonitor.right - mi.monitorInfo.rcMonitor.left).max(0) as u32;
-                        let h = (mi.monitorInfo.rcMonitor.bottom - mi.monitorInfo.rcMonitor.top).max(0) as u32;
-                        (w, h, 60)
-                    };
-                    (width > mw || height > mh) && hz >= 144
+                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+                }
+                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+                const PER_MONITOR: isize = -4;
+                // The monitor in its own pixels, as the swap chain's are, whatever
+                // the process declared of itself (one that declared nothing is told
+                // a monitor scaled by its DPI).
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+                if was != 0 {
+                    SetThreadDpiAwarenessContext(was);
+                }
+                if known {
+                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    width > mw || height > mh
                 } else {
                     false
                 }
@@ -14690,6 +14779,16 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
+    /// The host adapter's dedicated video memory in bytes (its physical
+    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
+    /// budget this does not move with other processes or `--card-budget`.
+    pub(crate) fn adapter_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -14704,6 +14803,34 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
+    /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
+    pub(crate) fn is_nvidia_blackwell(&self) -> bool {
+        static BLACKWELL: OnceLock<bool> = OnceLock::new();
+        *BLACKWELL.get_or_init(|| {
+            if on_wine() {
+                return false;
+            }
+            let Some(adapter) = self.adapter.as_ref() else {
+                return false;
+            };
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                return false;
+            };
+            if desc.VendorId != 0x10de {
+                return false;
+            }
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            is_nvidia_blackwell_description(&name)
+        })
     }
 
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
@@ -15518,6 +15645,22 @@ fn pump() {
             DispatchMessageW(&message);
         }
     }
+}
+
+pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL") {
+        return true;
+    }
+    if upper.contains("QUADRO")
+        || upper.contains("RTX 5000")
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "ADA")
+    {
+        return false;
+    }
+    upper.contains("RTX 50")
 }
 
 #[cfg(test)]

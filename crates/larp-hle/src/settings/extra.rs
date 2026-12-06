@@ -52,6 +52,12 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
     Start {
+        key: "controls",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
+        first: Some("LARP_CONTROLS"),
+    },
+    Start {
         key: "prompts",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
@@ -142,8 +148,21 @@ fn controls_value(key: &str) -> Option<String> {
 
 /// `key = to` in `controls.ini`, its other lines kept.
 fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    let path = controls_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    set_controls_value_at(&controls_path(), key, to)
+}
+
+/// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
+/// (UTF-16 or a code page too). A file that is there but cannot be read is
+/// left as it is: written from nothing, it would lose every other line.
+fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
+    let text = match std::fs::read(path) {
+        Ok(bytes) => crate::modules::gameinput::mouse::decode_controls(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), %e, "controls.ini not read, so not written");
+            return Err(e);
+        }
+    };
     let mut found = false;
     let mut out: Vec<String> = text
         .lines()
@@ -389,6 +408,44 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
+    /// changes its line and keeps the others, instead of writing a file of
+    /// that one line.
+    #[test]
+    fn a_toggle_in_a_utf16_controls_ini_keeps_its_other_lines() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, bytes).expect("the file written");
+        set_controls_value_at(&path, "keyboard_driving", "1").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            after,
+            "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
+        );
+    }
+
+    /// A missing controls.ini is made with the one line; one that is there
+    /// but cannot be read (here a folder by that name) is not written over.
+    #[test]
+    fn a_controls_ini_that_cannot_be_read_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-unread-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
+        let missing = dir.join("missing.ini");
+        set_controls_value_at(&missing, "keyboard_driving", "1").expect("made");
+        let made = std::fs::read_to_string(&missing).unwrap_or_default();
+        let refused = set_controls_value_at(&dir.join("folder.ini"), "keyboard_driving", "1");
+        let still_a_folder = dir.join("folder.ini").is_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(made, "keyboard_driving = 1\r\n");
+        assert!(refused.is_err());
+        assert!(still_a_folder);
+    }
 
     #[test]
     fn performance_preset_only_uses_known_picture_settings() {

@@ -79,10 +79,15 @@ mod sampler {
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
 
-    /// The panel's width in characters. The graph has a bar for each three
-    /// pixels of it before scaling ([`GRAPH`] frames).
+    /// The panel's width in characters with English labels: its values are
+    /// laid against it, and [`Panel::fit`] widens the panel when a
+    /// translated label needs more. The graph has a bar for each three
+    /// pixels of the width before scaling ([`graph`] frames).
     const COLUMNS: u16 = 30;
-    const GRAPH: usize = COLUMNS as usize * 4;
+    /// The frames the graph has bars for at a panel `columns` wide.
+    fn graph(columns: u16) -> usize {
+        usize::from(columns) * 4
+    }
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
@@ -109,6 +114,10 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// The widest the panel was made while it shows: it does not
+        /// narrow again as a row comes and goes or a figure loses a digit,
+        /// which would move every value at the refresh.
+        columns: u16,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -133,18 +142,19 @@ mod sampler {
             *held = Some(Sampler {
                 toggles: t,
                 last: now,
-                times: VecDeque::with_capacity(GRAPH + 1),
+                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                columns: COLUMNS,
             });
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
-            if s.times.len() > GRAPH {
+            while s.times.len() > graph(s.columns) {
                 s.times.pop_front();
             }
             s.minute.push_back(ms);
@@ -162,7 +172,9 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        let panel = s.panel().fit(s.columns);
+        s.columns = panel.columns;
+        super::super::show_in_corner(panel);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {

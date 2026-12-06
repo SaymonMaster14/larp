@@ -1599,7 +1599,9 @@ struct Store {
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: u64,
+    looked: Option<u64>,
+    /// The kept-side ceiling at that look (zero without a budget).
+    limit: u64,
 }
 
 impl Store {
@@ -1678,38 +1680,30 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// is kept. The card is queried once a frame. The ceiling is enforced
+    /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        if self.looked == Some(frame) {
+            self.trim_to_limit(frame);
             return;
         }
-        self.looked = frame;
-        let Some(f) = crate::cardmem::figures() else {
-            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
-            return;
-        };
+        self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
-        // free space says (it counts every pool's holes, which a texture of
-        // another size does not fit: #889). On <= 8 GiB cards, default to
-        // min(budget/8, 512 MiB) when unset so long sessions do not hit the
-        // VRAM ceiling without evicting resident PSOs.
-        if let Some(cap) = kept_cap(f.budget) {
-            while self.kept_bytes > cap {
-                if self.drop_oldest(frame).is_none() {
-                    break;
-                }
-            }
-        }
+        let Some(f) = crate::cardmem::figures() else {
+            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
+            self.limit = 0;
+            self.trim_to_limit(frame);
+            return;
+        };
+        self.limit = kept_limit(f.target(), kept_cap());
+        self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -1718,6 +1712,14 @@ impl Store {
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+    }
+
+    fn trim_to_limit(&mut self, frame: u64) {
+        while self.limit == 0 || self.kept_bytes > self.limit {
+            if self.drop_oldest(frame).is_none() {
+                break;
+            }
         }
     }
 
@@ -1736,41 +1738,21 @@ impl Store {
     }
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; `"off"`
-/// disables the default cap. When unset, cards with a budget `<= 8 GiB`
-/// default to `min(budget / 8, 512 MiB)` so kept mip levels cannot bloat to
-/// the VRAM ceiling across long sessions (#889); larger cards keep as much
-/// as the card's budget leaves ([`Store::trim`]).
-fn kept_cap(budget: u64) -> Option<u64> {
+/// An explicit launch limit takes precedence over the target-based ceiling.
+fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let env = std::env::var("LARP_KEPT_MIPS_MB").ok();
-        let cap = resolve_kept_cap(env.as_deref(), budget);
+        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
         if let Some(bytes) = cap {
-            tracing::info!(
-                mb = bytes >> 20,
-                from_env = env.is_some(),
-                budget_mb = budget >> 20,
-                "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)"
-            );
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
         }
         cap
     })
-}
-
-fn resolve_kept_cap(env: Option<&str>, budget: u64) -> Option<u64> {
-    if let Some(v) = env {
-        let t = v.trim();
-        if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("unlimited") {
-            return None;
-        }
-        return parse_kept_cap(Some(t));
-    }
-    if budget > 0 && budget <= (8u64 << 30) {
-        Some((budget / 8).min(512 << 20))
-    } else {
-        None
-    }
 }
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
@@ -1780,7 +1762,16 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{parse_kept_cap, resolve_kept_cap};
+    use super::{kept_limit, parse_kept_cap};
+
+    #[test]
+    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
+        assert_eq!(kept_limit(0, None), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
+        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
@@ -1792,16 +1783,6 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
-    }
-
-    #[test]
-    fn small_cards_default_to_bounded_kept_mips_unless_disabled() {
-        let budget_8g = 7_300u64 << 20;
-        assert_eq!(resolve_kept_cap(None, budget_8g), Some(512 << 20));
-        assert_eq!(resolve_kept_cap(None, 3u64 << 30), Some(384 << 20));
-        assert_eq!(resolve_kept_cap(Some("off"), budget_8g), None);
-        assert_eq!(resolve_kept_cap(Some("256"), budget_8g), Some(256 << 20));
-        assert_eq!(resolve_kept_cap(None, 12u64 << 30), None);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
