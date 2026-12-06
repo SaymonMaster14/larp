@@ -60,6 +60,44 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+/// The writer the layer logs to: `LARP_LOG_FILE`'s file when set (appended,
+/// created), else stderr.
+///
+/// A reader that goes away closes a pipe, and `eprintln` inside a pipeline
+/// worker then panics ("failed printing to stderr: The pipe is being closed",
+/// os error 232): the worker dies holding the pipeline it was making, and
+/// every draw waiting for it waits forever. With a file named here the layer
+/// always has somewhere to write.
+struct FileMakeWriter(std::path::PathBuf);
+
+struct FileWriter(std::fs::File);
+
+impl std::io::Write for FileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileMakeWriter {
+    type Writer = FileWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        // Uma abertura por linha: nada fica preso se o arquivo for trocado, e
+        // um erro não envenena o subscriber (cai em stderr pelo `fmt`).
+        match std::fs::OpenOptions::new().create(true).append(true).open(&self.0) {
+            Ok(file) => FileWriter(file),
+            // Sem arquivo: um writer que engole, para não falhar em laço.
+            Err(_) => FileWriter(std::fs::File::open(std::path::Path::new("NUL")).unwrap_or_else(|_| {
+                std::fs::File::create(std::path::Path::new("NUL")).expect("NUL exists")
+            })),
+        }
+    }
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
@@ -72,7 +110,32 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_ansi(false)
+                .with_writer(writer()),
         )
         .try_init();
+}
+
+/// The layer's writer: a file when `LARP_LOG_FILE` names one, else stderr.
+enum Writer {
+    File(FileMakeWriter),
+    Stderr,
+}
+
+fn writer() -> Writer {
+    match std::env::var_os("LARP_LOG_FILE").filter(|p| !p.is_empty()) {
+        Some(path) => Writer::File(FileMakeWriter(std::path::PathBuf::from(path))),
+        None => Writer::Stderr,
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
+    type Writer = Box<dyn std::io::Write + 'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        match self {
+            Writer::File(file) => Box::new(file.make_writer()),
+            Writer::Stderr => Box::new(std::io::stderr()),
+        }
+    }
 }
