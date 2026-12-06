@@ -64,9 +64,10 @@ pub(crate) enum Op {
     RpmSyscall,
     ShadowFound,
     HeapPassWait,
+    SafeCopyFault,
 }
 
-const OPS: usize = 21;
+const OPS: usize = 22;
 
 const NAMES: [&str; OPS] = [
     "list::with_state",
@@ -90,6 +91,7 @@ const NAMES: [&str; OPS] = [
     "ReadProcessMemory",
     "shadow::found",
     "heap_pass_wait",
+    "safecopy::fault",
 ];
 
 static FRAMES: AtomicU64 = AtomicU64::new(0);

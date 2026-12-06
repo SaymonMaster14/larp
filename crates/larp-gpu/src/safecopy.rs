@@ -329,6 +329,25 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             step_read(if done { how::HEAPS } else { how::FAULTED });
             return done;
         }
+        if crate::perf_flags::opt_safecopy_private()
+            && crate::regions::in_private_heap(src as usize, len)
+        {
+            // Non-placeholder root `XMemVirtualAlloc` private heap
+            // (`PAGE_READWRITE`, no `PAGE_GUARD`, no section views). Any
+            // uncommitted sub-page faults with `EXCEPTION_ACCESS_VIOLATION`
+            // inside `larp_read_in_place` and cleanly falls back to
+            // `ReadProcessMemory`.
+            let _rp = crate::recprof::span(crate::recprof::Op::SafeCopyInPlace);
+            let done = crate::vmcalls::timed(
+                || unsafe { larp_read_in_place(dst, src, len) } == 0,
+                |_| crate::vmcalls::Vm::ReadInPlace,
+            );
+            if !done {
+                let _f = crate::recprof::span(crate::recprof::Op::SafeCopyFault);
+            }
+            step_read(if done { how::HEAPS } else { how::FAULTED });
+            return done;
+        }
         // While the runtime cannot change what the range shows; if it is
         // changing it now, the kernel reads it (and waits for it there).
         let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {

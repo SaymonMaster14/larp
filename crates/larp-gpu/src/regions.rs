@@ -330,6 +330,11 @@ fn coherent(base: usize, len: usize, protect: u32) {
 /// write-combined heap committed as it is used (`crate::wcdemand`) stays
 /// one of them: a read outside a live allocation commits its page.
 static COMMITTED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Lock-free published snapshot of [`COMMITTED`] (updated only a handful of
+/// times at boot, leaked for the run so hot-path readers avoid RwLock cache
+/// line bouncing across threads).
+static COMMITTED_READ: std::sync::atomic::AtomicPtr<Vec<(usize, usize)>> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 /// Whether [`COMMITTED`] holds any range.
 static ANY_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -341,6 +346,10 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    // SAFETY: null, or a Vec published for the run.
+    if let Some(list) = unsafe { COMMITTED_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() } {
+        return list.iter().any(|&(base, n)| base <= at && end <= base + n);
+    }
     COMMITTED
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -363,7 +372,63 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) 
         return;
     }
     all.push((base, len));
+    let snapshot = Box::leak(Box::new(all.clone()));
+    COMMITTED_READ.store(snapshot, std::sync::atomic::Ordering::Release);
     ANY_COMMITTED.store(true, Relaxed);
+}
+
+/// Non-placeholder root `XMemVirtualAlloc` reservations with plain
+/// `PAGE_READWRITE` protection (no `PAGE_GUARD`, no section placeholders for
+/// `XMemMapPhysicalPages`), e.g. the title's 16 GiB private streaming/BVH
+/// arena (`k=0x2000 f=0x21 p=0x4`). Sub-ranges are committed on demand;
+/// `safecopy::read` reads committed pages in place with `rep movsb` and its
+/// VEH backstop cleanly falls back to `ReadProcessMemory` on any uncommitted
+/// page (`EXCEPTION_ACCESS_VIOLATION`).
+static PRIVATE_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static PRIVATE_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(usize, usize)>> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static ANY_PRIVATE_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_private_rw_reservation(kind: u32, protect: u32, title_placed: bool) -> bool {
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGES_2M: u32 = 0x2000_0000;
+    const PAGES_64K_BIT: u32 = 0x40_0000;
+    const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
+    const HOST_PROTECTION: u32 = 0x1ff; // includes PAGE_GUARD (0x100)
+    const PAGE_READWRITE: u32 = 4;
+    if title_placed {
+        return false;
+    }
+    let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    !placeholder && (protect & HOST_PROTECTION) == PAGE_READWRITE
+}
+
+/// Whether all of `[at, at + len)` lies in a non-placeholder root
+/// `XMemVirtualAlloc` reservation with plain `PAGE_READWRITE` protection.
+pub(crate) fn in_private_heap(at: usize, len: usize) -> bool {
+    if !ANY_PRIVATE_HEAP.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    // SAFETY: null, or a Vec published for the run.
+    let Some(list) = (unsafe { PRIVATE_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        return false;
+    };
+    list.iter().any(|&(base, n)| base <= at && end <= base + n)
+}
+
+fn private_heap(base: usize, len: usize, kind: u32, protect: u32, title_placed: bool) {
+    if !is_private_rw_reservation(kind, protect, title_placed) {
+        return;
+    }
+    let mut all = PRIVATE_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
+        return;
+    }
+    all.push((base, len));
+    let snapshot = Box::leak(Box::new(all.clone()));
+    PRIVATE_HEAPS_READ.store(snapshot, std::sync::atomic::Ordering::Release);
+    ANY_PRIVATE_HEAP.store(true, Relaxed);
 }
 
 /// Whether all of `[at, at + len)` is memory the GPU owns;
@@ -823,6 +888,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
+    private_heap(base, len, kind, protect, title_placed);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
@@ -1421,5 +1487,21 @@ mod clamp_tests {
             clamp_in_map(&map, 0x3000_5000, 0x3000_6000, 0x3000_0000, 0x40_0000),
             None
         );
+    }
+
+    #[test]
+    fn private_rw_reservation_filter_accepts_arena_and_rejects_placeholders_and_guard() {
+        // Title's 16 GiB private streaming/BVH arena: MEM_RESERVE (0x2000), PAGE_READWRITE (0x4)
+        assert!(is_private_rw_reservation(0x2000, 0x4, false));
+        // Coherent heap with GPU bits above 0x1ff and PAGE_READWRITE
+        assert!(is_private_rw_reservation(0x2000_3000, 0x22004, false));
+        // Rejects 64 KiB placeholder reservation (XMemMapPhysicalPages)
+        assert!(!is_private_rw_reservation(0x2040_2000, 0x2404, false));
+        assert!(!is_private_rw_reservation(0x2040_2000, 0x4, false));
+        // Rejects title-placed sub-reservations
+        assert!(!is_private_rw_reservation(0x2000, 0x4, true));
+        // Rejects PAGE_GUARD (0x100) and PAGE_NOACCESS (0x1)
+        assert!(!is_private_rw_reservation(0x2000, 0x104, false));
+        assert!(!is_private_rw_reservation(0x2000, 0x1, false));
     }
 }

@@ -162,3 +162,13 @@ pub(crate) fn opt_heap_pass_fast() -> bool {
         "async background heap_pass worker + zero-wait recording + submit barrier",
     )
 }
+
+#[inline]
+pub(crate) fn opt_safecopy_private() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SAFECOPY_PRIVATE",
+        "in-place VEH safecopy on private RW XMemVirtualAlloc heaps + lock-free range lists",
+    )
+}

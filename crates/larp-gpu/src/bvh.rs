@@ -56,8 +56,16 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
-        return 0;
+    let (d0, d1) = if crate::perf_flags::opt_safecopy_private() {
+        let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
+            return 0;
+        };
+        (d0, d1)
+    } else {
+        let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+            return 0;
+        };
+        (d0, d1)
     };
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
