@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -493,14 +493,28 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
-/// 16-shard striped feed (`LARP_OPT_HEAPFEED_FAST`): partitions the fed
-/// graphics heap into disjoint 256 KiB address stripes so concurrent recording
-/// threads copy into independent 2 MiB staging arenas without serializing on
-/// one global `FEED` mutex, while preserving strict linearizable ordering for
-/// every overlapping byte range.
-const SHARDS: usize = 16;
-const STRIPE_SHIFT: usize = 18; // 256 KiB stripes
-const SHARD_ARENA_BYTES: u64 = 2 << 20; // 2 MiB per shard arena
+/// Striped heapfeed (`LARP_OPT_HEAPFEED_FAST` + `LARP_OPT_HEAPFEED_64`):
+/// partitions the fed graphics heap into disjoint address stripes so concurrent
+/// recording threads copy into independent staging arenas without serializing
+/// on one global `FEED` mutex, while preserving strict linearizable ordering
+/// for every overlapping byte range.
+/// - `LARP_OPT_HEAPFEED_64=1` (default): 64 shards × 16 KiB stripes (spreads
+///   bump-allocating threads across distinct shards immediately).
+/// - `LARP_OPT_HEAPFEED_64=0`: 16 shards × 256 KiB stripes (only shards 0..16
+///   are touched; arenas are allocated lazily).
+const SHARDS: usize = 64;
+const STRIPE_SHIFT_16: usize = 18; // 256 KiB stripes (16 shards)
+const STRIPE_SHIFT_64: usize = 14; // 16 KiB stripes (64 shards)
+const SHARD_ARENA_BYTES: u64 = 1 << 20; // 1 MiB lazily allocated per active shard
+
+#[inline(always)]
+fn stripe_params() -> (usize, usize) {
+    if crate::perf_flags::opt_heapfeed_64() {
+        (STRIPE_SHIFT_64, 63)
+    } else {
+        (STRIPE_SHIFT_16, 15)
+    }
+}
 
 struct Shard {
     queued: Vec<Queued>,
@@ -526,7 +540,7 @@ impl AlignedShard {
 static SHARDS_ARRAY: [AlignedShard; SHARDS] = [const { AlignedShard::new() }; SHARDS];
 /// Bitmask of shards with non-empty `queued` (bit `s` set on empty->non-empty
 /// transition under `SHARDS_ARRAY[s]` lock).
-static SHARD_MASK: AtomicU32 = AtomicU32::new(0);
+static SHARD_MASK: AtomicU64 = AtomicU64::new(0);
 
 impl Shard {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
@@ -650,7 +664,7 @@ fn written_in_shard(shard_idx: usize, start: usize, chunk_from: usize, chunk_to:
         }
         if queued_any && !shard.has_queued {
             shard.has_queued = true;
-            SHARD_MASK.fetch_or(1u32 << shard_idx, Ordering::Release);
+            SHARD_MASK.fetch_or(1u64 << shard_idx, Ordering::Release);
         }
         let passed = wanted.as_ref().map_or(chunk_to, |w| w.1) - at;
         if kept < passed {
@@ -722,15 +736,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     #[cfg(not(feature = "diagnostics"))]
     let use_sharded = crate::perf_flags::opt_heapfeed_fast() && stop != 0;
     if use_sharded {
+        let (stripe_shift, shard_mask) = stripe_params();
         let from = address.max(start);
         let to = end.min(stop);
         let mut chunk_from = from;
         while chunk_from < to {
             let rel = chunk_from - start;
-            let stripe = rel >> STRIPE_SHIFT;
-            let stripe_end = start.saturating_add((stripe + 1) << STRIPE_SHIFT);
+            let stripe = rel >> stripe_shift;
+            let stripe_end = start.saturating_add((stripe + 1) << stripe_shift);
             let chunk_to = to.min(stripe_end);
-            written_in_shard(stripe & (SHARDS - 1), start, chunk_from, chunk_to, event);
+            written_in_shard(stripe & shard_mask, start, chunk_from, chunk_to, event);
             chunk_from = chunk_to;
         }
         return;
@@ -1962,30 +1977,32 @@ mod tests {
     #[test]
     fn stripe_split_partitions_exact_bytes_and_maps_overlaps_to_same_shard() {
         let start = 0x1000_0000usize;
-        let from = start + (1 << STRIPE_SHIFT) - 128;
-        let to = start + (3 << STRIPE_SHIFT) + 512;
-        let mut chunks = Vec::new();
-        let mut cur = from;
-        while cur < to {
-            let rel = cur - start;
-            let stripe = rel >> STRIPE_SHIFT;
-            let stripe_end = start + ((stripe + 1) << STRIPE_SHIFT);
-            let chunk_to = to.min(stripe_end);
-            chunks.push((stripe & (SHARDS - 1), cur, chunk_to));
-            cur = chunk_to;
-        }
-        assert_eq!(chunks.len(), 4);
-        assert_eq!(chunks[0].1, from);
-        assert_eq!(chunks.last().unwrap().2, to);
-        for w in chunks.windows(2) {
-            assert_eq!(w[0].2, w[1].1);
-            assert_ne!(w[0].0, w[1].0);
-        }
-        // Any two accesses touching the same byte must land on the exact same shard.
-        for byte in [from, from + 127, from + 128, to - 1] {
-            let s1 = ((byte - start) >> STRIPE_SHIFT) & (SHARDS - 1);
-            let s2 = chunks.iter().find(|&&(_, a, b)| a <= byte && byte < b).unwrap().0;
-            assert_eq!(s1, s2);
+        for (stripe_shift, shard_mask) in [(STRIPE_SHIFT_16, 15usize), (STRIPE_SHIFT_64, 63usize)] {
+            let from = start + (1 << stripe_shift) - 128;
+            let to = start + (3 << stripe_shift) + 512;
+            let mut chunks = Vec::new();
+            let mut cur = from;
+            while cur < to {
+                let rel = cur - start;
+                let stripe = rel >> stripe_shift;
+                let stripe_end = start + ((stripe + 1) << stripe_shift);
+                let chunk_to = to.min(stripe_end);
+                chunks.push((stripe & shard_mask, cur, chunk_to));
+                cur = chunk_to;
+            }
+            assert_eq!(chunks.len(), 4);
+            assert_eq!(chunks[0].1, from);
+            assert_eq!(chunks.last().unwrap().2, to);
+            for w in chunks.windows(2) {
+                assert_eq!(w[0].2, w[1].1);
+                assert_ne!(w[0].0, w[1].0);
+            }
+            // Any two accesses touching the same byte must land on the exact same shard.
+            for byte in [from, from + 127, from + 128, to - 1] {
+                let s1 = ((byte - start) >> stripe_shift) & shard_mask;
+                let s2 = chunks.iter().find(|&&(_, a, b)| a <= byte && byte < b).unwrap().0;
+                assert_eq!(s1, s2);
+            }
         }
     }
 }

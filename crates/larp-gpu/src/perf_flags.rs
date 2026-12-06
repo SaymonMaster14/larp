@@ -193,6 +193,16 @@ pub(crate) fn opt_heap_pass_par() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_heapfeed_64() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_HEAPFEED_64",
+        "64-shard 16 KiB address-striped heapfeed arenas (eliminates bump-allocator shard collisions)",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
