@@ -2229,6 +2229,182 @@ fn enqueue_heap_pass(
     w.wake.notify_one();
 }
 
+/// Partitions `len` items evenly across `workers` chunks, returning `(lo, hi)`
+/// for worker `tid`.
+fn chunk_bounds(len: usize, workers: usize, tid: usize) -> (usize, usize) {
+    let workers = workers.max(1);
+    let base = len / workers;
+    let rem = len % workers;
+    let lo = tid * base + tid.min(rem);
+    let hi = lo + base + usize::from(tid < rem);
+    (lo, hi)
+}
+
+/// Evaluates one slot of `heap_pass` without touching `Picks`: mirrors the
+/// descriptor with `mirror_for_pass` (avoiding ghost re-marks into
+/// `buffer_changes`) and reuses its resolved `MadeOn` shadow copy.
+fn eval_heap_pass_slot(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+) -> Option<Picked> {
+    let handle = heap.handle(index)?;
+    let (view, made_on) = host.mirror_for_pass(index, handle)?;
+    crate::descriptor::host::buffer_copy_watched_from(&view, made_on).map(|(found, watch)| {
+        let copy = found.map(|(shadow, address, len)| (shadow, address, address + len));
+        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+    })
+}
+
+const HEAP_PASS_MAX_WORKERS: usize = 4;
+
+struct HeapPassParState {
+    epoch: u64,
+    heap: usize,
+    host: usize,
+    slots_ptr: usize,
+    slots_len: usize,
+    remaining: usize,
+    chunks: [Vec<(u32, Option<Picked>)>; HEAP_PASS_MAX_WORKERS],
+}
+
+struct HeapPassPool {
+    workers: usize,
+    state: std::sync::Mutex<HeapPassParState>,
+    go: std::sync::Condvar,
+    done: std::sync::Condvar,
+}
+
+fn heap_pass_pool() -> &'static std::sync::Arc<HeapPassPool> {
+    static POOL: std::sync::OnceLock<std::sync::Arc<HeapPassPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| (n.get() / 3).clamp(1, HEAP_PASS_MAX_WORKERS))
+            .unwrap_or(HEAP_PASS_MAX_WORKERS);
+        let pool = std::sync::Arc::new(HeapPassPool {
+            workers,
+            state: std::sync::Mutex::new(HeapPassParState {
+                epoch: 0,
+                heap: 0,
+                host: 0,
+                slots_ptr: 0,
+                slots_len: 0,
+                remaining: 0,
+                chunks: std::array::from_fn(|_| Vec::new()),
+            }),
+            go: std::sync::Condvar::new(),
+            done: std::sync::Condvar::new(),
+        });
+        for tid in 1..workers {
+            let p = pool.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("larp-heap-pass-w{tid}"))
+                .spawn(move || {
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let (heap_ptr, host_ptr, slots_ptr, slots_len, epoch) = {
+                            let mut g = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.epoch == seen_epoch {
+                                g = p.go.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            (g.heap, g.host, g.slots_ptr, g.slots_len, g.epoch)
+                        };
+                        seen_epoch = epoch;
+                        struct DoneGuard<'a>(&'a HeapPassPool, usize, Option<Vec<(u32, Option<Picked>)>>);
+                        impl Drop for DoneGuard<'_> {
+                            fn drop(&mut self) {
+                                let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(v) = self.2.take() {
+                                    g.chunks[self.1] = v;
+                                }
+                                g.remaining = g.remaining.saturating_sub(1);
+                                if g.remaining == 0 {
+                                    self.0.done.notify_one();
+                                }
+                            }
+                        }
+                        let mut guard = DoneGuard(&p, tid, None);
+                        // SAFETY: caller holds `HEAP_PICKS` and waits on `done`
+                        // until `remaining == 0` before releasing `heap`, `host`,
+                        // or `slots`. Every slot index in `slots` is distinct.
+                        let heap = unsafe { &*(heap_ptr as *const crate::descriptor::Heap) };
+                        let host = unsafe { &*(host_ptr as *const crate::descriptor::host::HostHeap) };
+                        let slots = unsafe { std::slice::from_raw_parts(slots_ptr as *const u32, slots_len) };
+                        let (lo, hi) = chunk_bounds(slots_len, p.workers, tid);
+                        let mut out = Vec::with_capacity(hi - lo);
+                        for &index in &slots[lo..hi] {
+                            out.push((index, eval_heap_pass_slot(heap, host, index)));
+                        }
+                        guard.2 = Some(out);
+                    }
+                });
+        }
+        pool
+    })
+}
+
+/// Evaluates `slots` in parallel across the persistent `HeapPassPool` workers
+/// and applies changed picks to `picks` in exact sorted order.
+fn eval_heap_pass_parallel(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    slots: &[u32],
+    picks: &mut Picks,
+) {
+    let pool = heap_pass_pool();
+    if pool.workers <= 1 || slots.len() < 128 {
+        for &index in slots {
+            let now = eval_heap_pass_slot(heap, host, index);
+            if !same_picked(picks.slots.get(&index), now.as_ref()) {
+                picks.take(index);
+                if let Some(now) = now {
+                    picks.put(index, now);
+                }
+            }
+        }
+        return;
+    }
+    let workers = pool.workers;
+    {
+        let mut g = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.heap = std::ptr::from_ref(heap) as usize;
+        g.host = std::ptr::from_ref(host) as usize;
+        g.slots_ptr = slots.as_ptr() as usize;
+        g.slots_len = slots.len();
+        g.remaining = workers - 1;
+        g.epoch = g.epoch.wrapping_add(1);
+        pool.go.notify_all();
+    }
+    // Worker #0 runs chunk 0 inline on the calling thread while helpers 1..workers run chunks 1..workers.
+    let (lo0, hi0) = chunk_bounds(slots.len(), workers, 0);
+    let mut chunk0 = Vec::with_capacity(hi0 - lo0);
+    for &index in &slots[lo0..hi0] {
+        chunk0.push((index, eval_heap_pass_slot(heap, host, index)));
+    }
+    let helper_chunks = {
+        let mut g = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.remaining != 0 {
+            g = pool.done.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        let mut taken: [Vec<(u32, Option<Picked>)>; HEAP_PASS_MAX_WORKERS] = std::array::from_fn(|_| Vec::new());
+        for tid in 1..workers {
+            taken[tid] = std::mem::take(&mut g.chunks[tid]);
+        }
+        taken
+    };
+    for (index, now) in chunk0
+        .into_iter()
+        .chain(helper_chunks.into_iter().skip(1).take(workers - 1).flatten())
+    {
+        if !same_picked(picks.slots.get(&index), now.as_ref()) {
+            picks.take(index);
+            if let Some(now) = now {
+                picks.put(index, now);
+            }
+        }
+    }
+}
+
 /// One heap buffer views pass over host heap `host` (of title heap
 /// `heap`) with its kept picks `picks`, under the picks' lock: brings the
 /// picks up to date and returns the spans the heap's views read.
@@ -2325,7 +2501,11 @@ fn heap_pass(
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let async_pass = crate::perf_flags::opt_heap_pass_fast();
-    let mut alive = !GONE.load(Ordering::Relaxed) && (async_pass || crate::descriptor::host::device_removed().is_none());
+    let par_pass = !cfg!(feature = "diagnostics") && fast_bind && crate::perf_flags::opt_heap_pass_par();
+    let mut alive = !GONE.load(Ordering::Relaxed) && (async_pass || par_pass || crate::descriptor::host::device_removed().is_none());
+    if par_pass {
+        eval_heap_pass_parallel(heap, host, &slots, picks);
+    } else {
     for (n, &index) in slots.iter().enumerate() {
         // With the switch on, what was kept of the slot stays in place
         // until the look shows it changed (most named slots have not).
@@ -2426,7 +2606,8 @@ fn heap_pass(
             picks.put(index, now);
         }
     }
-    if async_pass && alive && !slots.is_empty() && let Some(why) = crate::descriptor::host::device_removed() {
+    }
+    if (async_pass || par_pass) && alive && !slots.is_empty() && let Some(why) = crate::descriptor::host::device_removed() {
         GONE.store(true, Ordering::Relaxed);
         let tail = slots.len().saturating_sub(64);
         let last: Vec<String> = slots[tail..]
@@ -8802,5 +8983,20 @@ mod picks_tests {
             assert!(picks.take(s).is_some());
         }
         assert!(picks.by_watch_small.is_empty() && picks.by_watch_large.is_empty());
+    }
+
+    #[test]
+    fn chunk_bounds_partitions_exact_indices_in_order() {
+        for len in [0usize, 1, 3, 4, 5, 17, 128, 7174] {
+            for workers in 1..=4 {
+                let mut covered = Vec::new();
+                for tid in 0..workers {
+                    let (lo, hi) = chunk_bounds(len, workers, tid);
+                    assert!(lo <= hi && hi <= len);
+                    covered.extend(lo..hi);
+                }
+                assert_eq!(covered, (0..len).collect::<Vec<_>>());
+            }
+        }
     }
 }

@@ -1628,7 +1628,7 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all. (Under the slot's make stripe.)
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    fn note_buffer_opt(&self, index: u32, view: Option<&View>, skip_requeue: bool) {
         if self.sampler {
             return;
         }
@@ -1679,9 +1679,14 @@ impl HostHeap {
         }
         // A buffer view written over a buffer view: no change of
         // membership (transitions are made under the stripe and the set's
-        // lock), only the mark.
+        // lock), only the mark. When called from `heap_pass` itself
+        // (`skip_requeue`), `heap_pass` is already updating `picks` from this
+        // view right now, so re-marking `index` would pointlessly force the
+        // next frame's pass to re-inspect an untouched slot.
         if fast && stride.is_some() && member {
-            self.mark_changed(index, true);
+            if !skip_requeue {
+                self.mark_changed(index, true);
+            }
             return;
         }
         let was = {
@@ -1700,7 +1705,7 @@ impl HostHeap {
             }
         };
         // Marked after the transition is published.
-        if was {
+        if was && !skip_requeue {
             self.mark_changed(index, fast);
         }
     }
@@ -1999,28 +2004,22 @@ impl HostHeap {
         let _ = self.make_from_known(index, handle, By::Write, false, Some((key, known)));
     }
 
+    /// Mirror specialized for `heap_pass` (`LARP_OPT_HEAP_PASS_PAR`): avoids
+    /// re-marking the slot into `buffer_changes()` for the next pass and
+    /// returns the `MadeOn` shadow copy resolved during descriptor creation so
+    /// `heap_pass` skips a duplicate `shadow::found` lookup.
+    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<(View, MadeOn)> {
+        let mut made_on: MadeOn = None;
+        let view = self
+            .make_from_known_inner(index, handle, By::Draw, false, None, true, Some(&mut made_on))?
+            .into_owned();
+        Some((view, made_on))
+    }
+
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         self.make_from_known(index, handle, by, again, None).map(std::borrow::Cow::into_owned)
     }
 
-    /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
-    /// whether it is or not ([`HostHeap::remake`]).
-    ///
-    /// The record is read under the lock over `made` and judged under it
-    /// to the end: a making that read it before the lock could make the
-    /// slot from a record older than the one a making on another thread
-    /// made it from meanwhile, and the layer's writes of a record the
-    /// slot's own (`super::event_record`) are made under it.
-    ///
-    /// `made` keeps the key of the record each slot was last made from: 0
-    /// for a slot null or left for later, [`REMADE_AWAY`] for one that
-    /// shows a view made from its record although that record names
-    /// another texture now (kept on it by a hold, `crate::texevents::hold`):
-    /// any making of the record makes the slot, and a record of no view
-    /// makes it null.
-    ///
-    /// `known`: the key of the record the caller wrote and the view it
-    /// wrote it for ([`HostHeap::mirror_written`]).
     fn make_from_known<'k>(
         &self,
         index: u32,
@@ -2028,6 +2027,19 @@ impl HostHeap {
         by: By,
         again: bool,
         known: Option<(u64, &'k View)>,
+    ) -> Option<std::borrow::Cow<'k, View>> {
+        self.make_from_known_inner(index, handle, by, again, known, false, None)
+    }
+
+    fn make_from_known_inner<'k>(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        known: Option<(u64, &'k View)>,
+        from_pass: bool,
+        made_on: Option<&mut MadeOn>,
     ) -> Option<std::borrow::Cow<'k, View>> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
@@ -2179,14 +2191,14 @@ impl HostHeap {
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                 self.set_null_kind(index, if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV });
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer_opt(index, None, from_pass);
                 crate::texevents::not_shown(handle);
                 // Forgotten by the registry (shown and lingering), under
                 // the stripe.
                 self.set_event_shown(index, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer_opt(index, None, from_pass);
             } else if self.event_shown(index) {
                 // (A slot made null meanwhile whose record names no view
                 // now, which the registry may still know (a judgement, or a
@@ -2257,7 +2269,7 @@ impl HostHeap {
                     self.set_event_shown(index, false);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer_opt(index, Some(&view), from_pass);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2339,7 +2351,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make(&view, self.cpu(index))
+                make_with_copy(&view, self.cpu(index), made_on)
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -2708,6 +2720,41 @@ pub(crate) fn buffer_copy_watched(
     Some((found, watch))
 }
 
+/// Same answer as [`buffer_copy_watched`] (`(Option<(Arc<Shadow>, address, len)>, watch)`),
+/// reusing the `MadeOn` copy resolved during `HostHeap::mirror_for_pass` when
+/// it matches `buffer_extent(view)` to avoid a duplicate `shadow::found` lookup.
+#[allow(clippy::type_complexity)]
+pub(crate) fn buffer_copy_watched_from(
+    view: &View,
+    made_on: MadeOn,
+) -> Option<(Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>, (u64, u64))> {
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    let extent = buffer_extent(view);
+    let end = address.saturating_add(len);
+    let watch = extent.map_or((address, end), |(base, width)| {
+        (base.min(address), base.saturating_add(width.max(1)).max(end))
+    });
+    if let Some((shadow, (base, width))) = made_on
+        && extent == Some((base, width))
+        && address >= base
+        && address - base < width.max(1)
+    {
+        return Some((Some((shadow, address, len)), watch));
+    }
+    if let Some((base, width)) = extent
+        && address >= base
+        && address - base < width.max(1)
+        && let Some(shadow) = crate::shadow::found(base, width)
+    {
+        return Some((Some((shadow.shared(), address, len)), watch));
+    }
+    let found = crate::shadow::found(address, len).map(|shadow| (shadow.shared(), address, len));
+    Some((found, watch))
+}
+
 /// [`buffer_copy_by`]'s answer for `view` from the host copy its slot was
 /// made on ([`make_with_copy`]) and the range `(base, width)` that copy was
 /// found by: `Some(answer)` where that lookup decides it (the view reads
@@ -3044,16 +3091,7 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-fn buffer_srv(
-    address: u64,
-    len: u64,
-    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
-    buffer_srv_on_copy(address, len, desc, at, None)
-}
-
-/// [`buffer_srv`], giving `copy` the host copy it was made on.
+/// Builds a buffer SRV at `at`, giving `copy` the host copy it was made on.
 fn buffer_srv_on_copy(
     address: u64,
     len: u64,
@@ -3266,20 +3304,7 @@ fn buffer_srv_on(
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
-/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
-/// written by shaders (upload memory).
-/// shortcut: what shaders write stays in the host copy; title memory (and
-/// so the CPU, and copies run on the CPU) does not see it.
-fn buffer_uav(
-    address: u64,
-    len: u64,
-    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
-    buffer_uav_on_copy(address, len, desc, at, None)
-}
-
-/// [`buffer_uav`], giving `copy` the host copy it was made on.
+/// bytes) on its host copy, giving `copy` the host copy it was made on.
 fn buffer_uav_on_copy(
     address: u64,
     len: u64,
@@ -3652,7 +3677,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
 
 /// The host copy a buffer view's slot was made on, and the title range
 /// (address, bytes) it was found by ([`buffer_extent`]).
-pub(super) type MadeOn = Option<(std::sync::Arc<crate::shadow::Shadow>, (u64, u64))>;
+pub(crate) type MadeOn = Option<(std::sync::Arc<crate::shadow::Shadow>, (u64, u64))>;
 
 /// [`make`]; for a placed buffer view `copy`, if given, is given the host
 /// copy the descriptor was made on and the range it was found by, so a
@@ -3731,7 +3756,7 @@ pub(super) fn make_with_copy(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, copy:
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                buffer_srv_on_copy(data as u64, len, srv_desc(desc), at, copy)
             } else {
                 None
             }
@@ -3741,7 +3766,7 @@ pub(super) fn make_with_copy(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, copy:
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer_uav_on_copy(data as u64, len, uav_desc(desc), at, copy)
                     }
                     _ => None,
                 };

@@ -172,3 +172,13 @@ pub(crate) fn opt_safecopy_private() -> bool {
         "in-place VEH safecopy on private RW XMemVirtualAlloc heaps + lock-free range lists",
     )
 }
+
+#[inline]
+pub(crate) fn opt_heap_pass_par() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_HEAP_PASS_PAR",
+        "parallel 4-thread heap_pass + skip ghost re-mark + reuse MadeOn copy",
+    )
+}
