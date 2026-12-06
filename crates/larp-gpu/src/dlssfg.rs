@@ -2293,16 +2293,17 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     if caught_up && smooth_pacer() {
         // `catch_up` just presented the previous frame's `Kept` picture at `now`.
-        // Space all `each + 1` new pictures across `interval / (each + 2)` so
-        // `Generated(0)` never collides back-to-back with `Kept` at t+0.1 ms,
-        // while `Kept(new)` still lands with clean margin before the next frame.
-        let step = p.interval / (each + 2);
-        let max_shift = step / 2;
+        // Keep a short separation (at most 4 ms) before `Generated(0)` so it does
+        // not collide back-to-back with `Kept(prev)` while avoiding an extra
+        // ~15-20 ms latency shift on `Kept(new)` at low native frame rates.
+        let step = p.interval / (each + 1);
+        let lead = (step / 4).min(Duration::from_millis(4));
+        let max_shift = (step / 2).saturating_sub(lead);
         p.anchor = pace_from_made().then_some((p.sent, now, max_shift));
         for k in 0..each {
-            p.waiting.push_back((now + step * (k + 1), Shown::Generated(k as usize)));
+            p.waiting.push_back((now + lead + step * k, Shown::Generated(k as usize)));
         }
-        p.waiting.push_back((now + step * (each + 1), Shown::Kept));
+        p.waiting.push_back((now + lead + step * each, Shown::Kept));
     } else {
         // The first generated frame now; the others and the title's own at
         // even steps of its frame time.

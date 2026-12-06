@@ -110,7 +110,10 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+/// 500 Hz host input polling (~1 ms average poll latency instead of ~4-8 ms);
+/// empty XInput slots are probed on a separate 1 s thread.
+const POLL: Duration = Duration::from_millis(2);
+const RUMBLE_POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -710,6 +713,16 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                };
+                // Match the title's priority-2 job workers so controller polling
+                // is never starved during heavy frames.
+                // SAFETY: current thread's own scheduling priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+            }
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -718,7 +731,7 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(RUMBLE_POLL);
                 hub.rumble();
             }
         });
