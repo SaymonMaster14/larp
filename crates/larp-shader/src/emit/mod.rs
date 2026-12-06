@@ -517,15 +517,17 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
+    let gone = by_hash::stripped_gone(c);
+    let loops_open = by_hash::loops_open(c);
+    ir::with_gone(gone, || {
+        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
                 lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
             }
             r => r,
-        }
+        })
     })
 }
 
