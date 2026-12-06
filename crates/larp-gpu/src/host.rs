@@ -13355,12 +13355,24 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 4;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: `LARP_SWAP_BUFFERS` (2..=8, default 4 so
+/// NGX/FSR frame generation 2x/3x/4x does not stall `Present()` waiting for a
+/// flip-discard back buffer), or Streamline's own count when active.
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let count = std::env::var("LARP_SWAP_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(BUFFERS, |n| n.clamp(2, 8));
+        tracing::info!(buffers = count, "swap chain: back buffer count (LARP_SWAP_BUFFERS)");
+        count
+    })
 }
 
 /// Whether the swap chain was made to present without waiting for the

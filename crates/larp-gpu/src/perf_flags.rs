@@ -16,6 +16,7 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
@@ -67,16 +68,16 @@ pub(crate) fn toggle_gen() -> u64 {
     0
 }
 
-/// Opt-in (`LARP_OPT_ASYNC_WORLD_PSOS=1`, default OFF): skips blocking
+/// Default ON (`LARP_OPT_ASYNC_WORLD_PSOS=0` disables): skips blocking
 /// `wait_for()` for newly-seen non-lasting graphics PSOs during steady 3D
-/// world rendering (`>= 120` consecutive frames with `>= 500` draws). Trades
+/// world rendering (`>= 30` consecutive frames with `>= 500` draws). Trades
 /// brief missing first draws / momentary pop-in while background workers
-/// compile for much lower worst-frame hitches; lasting/compute/LUT pipelines
-/// still wait synchronously.
+/// compile for elimination of 1-2s shader-compile freezes; lasting/compute/
+/// skin-bake pipelines still wait synchronously.
 #[inline]
 pub(crate) fn opt_async_world_psos() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_opt_in(
+    env_bool(
         &ON,
         "LARP_OPT_ASYNC_WORLD_PSOS",
         "async non-lasting graphics PSOs in steady open world",

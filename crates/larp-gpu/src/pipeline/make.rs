@@ -324,7 +324,7 @@ static STEADY_WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Minimum consecutive steady-world frames before newly-seen non-lasting
 /// graphics PSOs compile asynchronously on background workers.
-const STEADY_WORLD_THRESHOLD: u64 = 120;
+const STEADY_WORLD_THRESHOLD: u64 = 30;
 
 /// Called once per present with the number of draws recorded in that frame.
 pub(crate) fn note_present(frame_draws: u64) {

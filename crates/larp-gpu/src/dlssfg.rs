@@ -899,6 +899,26 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+#[cfg(test)]
+#[test]
+fn smooth_interval_rejects_isolated_frame_spike() {
+    let ms = Duration::from_millis;
+    let mut recent = VecDeque::with_capacity(5);
+    let mut interval = ms(55);
+    for _ in 0..4 {
+        interval = smooth_interval(&mut recent, interval, ms(55));
+    }
+    assert_eq!(interval, ms(55));
+    // A single 100 ms hitch must not stretch the cadence window.
+    interval = smooth_interval(&mut recent, interval, ms(100));
+    assert_eq!(interval, ms(55));
+    // Sustained shift to 40 ms converges smoothly once the median moves.
+    for _ in 0..4 {
+        interval = smooth_interval(&mut recent, interval, ms(40));
+    }
+    assert!(interval < ms(48) && interval >= ms(40), "interval={interval:?}");
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -917,9 +937,13 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
-    /// The title's last present, and the time between its presents.
+    /// The title's last present, and the smoothed time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    /// Sliding window of the last 5 clamped frame steps so a single spike
+    /// (e.g. page fault or streaming hitch) does not stretch the next frames'
+    /// pacing cadence.
+    recent_steps: VecDeque<Duration>,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -929,13 +953,10 @@ struct Presenting {
     step: Duration,
     failures: u32,
     /// The first generated picture of the title's last frame, until the card
-    /// has made it: our fence's value behind it, and the title's present.
-    /// The pictures that wait are shown at their steps from when it is made
-    /// ([`pacer`]), not from the present: it is shown the moment it is made,
-    /// a generation's time after the present, and the title's own picture,
-    /// ready long before its time, would otherwise follow it by that much
-    /// less than a step (short and long steps in turn).
-    anchor: Option<(u64, Instant)>,
+    /// has made it: our fence's value behind it, the title's present, and the
+    /// maximum allowed shift so `Shown::Kept` always keeps margin before the
+    /// next title frame.
+    anchor: Option<(u64, Instant, Duration)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -968,6 +989,7 @@ impl Presenting {
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
+            recent_steps: VecDeque::with_capacity(5),
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -1111,9 +1133,11 @@ impl Presenting {
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
-    fn catch_up(&mut self, host: &Host) {
+    /// Returns `true` if `Shown::Kept` had to be presented right now.
+    fn catch_up(&mut self, host: &Host) -> bool {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
+        let mut showed_kept = false;
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
@@ -1122,9 +1146,11 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
+                    showed_kept = true;
                 }
             }
         }
+        showed_kept
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -1513,16 +1539,20 @@ pub(crate) fn present(
         p.swap_chain = swap_chain.clone();
     }
     // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    let caught_up = p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
-        p.interval = (p.interval + step) / 2;
+        let clamped = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+        if smooth_pacer() {
+            p.interval = smooth_interval(&mut p.recent_steps, p.interval, clamped);
+        } else {
+            // Half the last step and half the one before: one long frame does
+            // not double the next frame's steps.
+            p.interval = (p.interval + clamped) / 2;
+        }
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -1784,19 +1814,64 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    if caught_up && smooth_pacer() {
+        // `catch_up` just presented the previous frame's `Kept` picture at `now`.
+        // Space all `each + 1` new pictures across `interval / (each + 2)` so
+        // `Generated(0)` never collides back-to-back with `Kept` at t+0.1 ms,
+        // while `Kept(new)` still lands with clean margin before the next frame.
+        let step = p.interval / (each + 2);
+        let max_shift = step / 2;
+        p.anchor = pace_from_made().then_some((p.sent, now, max_shift));
+        for k in 0..each {
+            p.waiting.push_back((now + step * (k + 1), Shown::Generated(k as usize)));
+        }
+        p.waiting.push_back((now + step * (each + 1), Shown::Kept));
+    } else {
+        // The first generated frame now; the others and the title's own at
+        // even steps of its frame time.
+        p.show(host, Shown::Generated(0));
+        // The steps start when the card has made that picture (`pacer`).
+        let step = p.interval / (each + 1);
+        let max_shift = if smooth_pacer() { step / 2 } else { p.interval / 4 };
+        p.anchor = pace_from_made().then_some((p.sent, now, max_shift));
+        for k in 1..each {
+            p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        }
+        p.waiting.push_back((now + step * each, Shown::Kept));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true
+}
+
+/// Whether the spike-resistant FG pacer (`LARP_FG_PACER_SMOOTH`, on unless `0`)
+/// is active: 5-frame median interval smoothing, half-step anchor clamp, and
+/// non-colliding `catch_up` spacing.
+fn smooth_pacer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_PACER_SMOOTH").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "frame generation: smooth pacer (LARP_FG_PACER_SMOOTH)");
+        on
+    })
+}
+
+/// Updates `interval` using the median of the last 5 clamped frame steps
+/// blended 75/25 with the previous estimate so isolated hitches do not distort
+/// subsequent pacing windows.
+fn smooth_interval(recent: &mut VecDeque<Duration>, prev: Duration, step: Duration) -> Duration {
+    if recent.len() == 5 {
+        recent.pop_front();
+    }
+    recent.push_back(step);
+    let n = recent.len();
+    let mut sorted = [Duration::ZERO; 5];
+    for (dst, &src) in sorted.iter_mut().zip(recent.iter()) {
+        *dst = src;
+    }
+    sorted[..n].sort_unstable();
+    let median = sorted[n / 2];
+    if n <= 2 { median } else { (prev + median) / 2 }
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -1823,22 +1898,33 @@ fn pace_from_made() -> bool {
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+        // Default TIME_CRITICAL (15) so the pacer is never preempted by the
+        // title's 13 priority-2 job workers when a paced present is due.
+        let priority = std::env::var("LARP_FG_PACER_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(15, |p| if p >= 15 { 15 } else { p.clamp(-2, 2) });
+        if priority != 0 {
+            // SAFETY: this thread's own scheduling priority.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority)) };
+        }
+        tracing::info!(priority, "frame generation: pacer thread priority (LARP_FG_PACER_PRIORITY)");
+    }
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
         // The first generated picture not yet made: once the card has made
-        // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; at most a quarter of the title's frame time is
-        // waited for or added, so the title's own picture stays ahead of
-        // its next present.
+        // it, the pictures that wait move by the time that took, bounded by
+        // `most` so the title's own picture stays ahead of its next present.
         if let Some(p) = presenting.as_mut()
-            && let Some((value, since)) = p.anchor
+            && let Some((value, since, most)) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            let most = p.interval / 4;
             if made || took >= most {
                 p.anchor = None;
                 let shift = took.min(most);
@@ -1847,7 +1933,7 @@ fn pacer() {
                 }
             } else {
                 presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .wait_timeout(presenting, Duration::from_micros(250))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;

@@ -804,27 +804,42 @@ struct Entry {
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
-/// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Box<[Entry]>>; PAGES]);
+/// Entries by index, in pages made at their first use, plus a per-page live
+/// counter of entries holding `Entry::kept` so [`sweep`] skips empty pages
+/// without faulting hundreds of MB of dead pages back from the pagefile.
+struct Table {
+    pages: [OnceLock<Box<[Entry]>>; PAGES],
+    live: [AtomicU32; PAGES],
+}
 
 impl Table {
+    const fn new() -> Self {
+        Self {
+            pages: [const { OnceLock::new() }; PAGES],
+            live: [const { AtomicU32::new(0) }; PAGES],
+        }
+    }
+
     /// Entry `i`, its page made now if it is not yet; none past the table.
     fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        let page = self
+            .pages
+            .get(i as usize / PAGE)?
+            .get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
         page.get(i as usize % PAGE)
     }
 
     /// Entry `i`, if its page is made.
     fn made(&self, i: u32) -> Option<&Entry> {
-        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
+        self.pages.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
     }
 }
 
-static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static TABLE: Table = Table::new();
 /// The entries of the views of placed memory whose end is told (shader
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
-static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static PLACED_TABLE: Table = Table::new();
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
@@ -1498,8 +1513,19 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(
+    table: &Table,
+    page: usize,
+    e: &Entry,
+    held: &mut Option<Arc<Kept>>,
+    kept: &Arc<Kept>,
+    new: u64,
+    now: u64,
+) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
+    if old.is_none() {
+        table.live[page].fetch_add(1, Release);
+    }
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
     let was = e.key.swap(new, AcqRel);
@@ -1568,7 +1594,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(&TABLE, i as usize / PAGE, e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -1654,7 +1680,7 @@ fn take_entry_of(r: &Record, make: bool, entry: Option<(u32, u32)>) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(&PLACED_TABLE, i as usize / PAGE, e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -2202,7 +2228,10 @@ pub(crate) fn sweep() {
     }
     let now = frame + 1;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
+        for (p, page) in table.pages.iter().enumerate() {
+            if table.live[p].load(Acquire) == 0 {
+                continue;
+            }
             let Some(page) = page.get() else { continue };
             for (n, e) in page.iter().enumerate() {
                 let used = e.used.load(Relaxed);
@@ -2226,6 +2255,7 @@ pub(crate) fn sweep() {
                 // ends.
                 e.view.store(std::ptr::null_mut(), Release);
                 if let Some(kept) = held.take() {
+                    table.live[p].fetch_sub(1, AcqRel);
                     count(let_go);
                     retire(Ended::Kept(kept));
                 }
@@ -2476,12 +2506,22 @@ pub(crate) fn line(frames: f64) {
     let changes = SEQ.load(Relaxed);
     let changes = changes - SEEN.swap(changes, Relaxed);
     let mut kept = 0;
-    for page in TABLE.0.iter().filter_map(OnceLock::get) {
-        kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+    for (p, page) in TABLE.pages.iter().enumerate() {
+        if TABLE.live[p].load(Relaxed) == 0 {
+            continue;
+        }
+        if let Some(page) = page.get() {
+            kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        }
     }
     let mut kept_named = 0;
-    for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
-        kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+    for (p, page) in PLACED_TABLE.pages.iter().enumerate() {
+        if PLACED_TABLE.live[p].load(Relaxed) == 0 {
+            continue;
+        }
+        if let Some(page) = page.get() {
+            kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        }
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(
