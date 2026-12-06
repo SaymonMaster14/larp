@@ -142,3 +142,13 @@ pub(crate) fn opt_fast_views() -> bool {
         "lock-free note_buffer bitmap + mirror_written + fast ExecuteIndirect/copy",
     )
 }
+
+#[inline]
+pub(crate) fn opt_heapfeed_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_HEAPFEED_FAST",
+        "16-shard striped heapfeed arenas + zero-alloc outside + per-shard coalescing",
+    )
+}

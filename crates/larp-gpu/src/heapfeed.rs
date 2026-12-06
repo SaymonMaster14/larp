@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -306,6 +306,7 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
 fn take(src: usize, dst: *mut u8, len: usize) {
+    let _rp = crate::recprof::span(crate::recprof::Op::HeapFeedCopy);
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
@@ -474,6 +475,189 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
+/// 16-shard striped feed (`LARP_OPT_HEAPFEED_FAST`): partitions the fed
+/// graphics heap into disjoint 256 KiB address stripes so concurrent recording
+/// threads copy into independent 2 MiB staging arenas without serializing on
+/// one global `FEED` mutex, while preserving strict linearizable ordering for
+/// every overlapping byte range.
+const SHARDS: usize = 16;
+const STRIPE_SHIFT: usize = 18; // 256 KiB stripes
+const SHARD_ARENA_BYTES: u64 = 2 << 20; // 2 MiB per shard arena
+
+struct Shard {
+    queued: Vec<Queued>,
+    staging: Staging,
+    cards_own: Vec<(usize, usize)>,
+    has_queued: bool,
+}
+
+#[repr(align(64))]
+struct AlignedShard(Mutex<Shard>);
+
+impl AlignedShard {
+    const fn new() -> Self {
+        Self(Mutex::new(Shard {
+            queued: Vec::new(),
+            staging: Staging::with_arena("upload memory of the fed graphics heap (shard)", uploads_made, SHARD_ARENA_BYTES),
+            cards_own: Vec::new(),
+            has_queued: false,
+        }))
+    }
+}
+
+static SHARDS_ARRAY: [AlignedShard; SHARDS] = [const { AlignedShard::new() }; SHARDS];
+/// Bitmask of shards with non-empty `queued` (bit `s` set on empty->non-empty
+/// transition under `SHARDS_ARRAY[s]` lock).
+static SHARD_MASK: AtomicU32 = AtomicU32::new(0);
+
+impl Shard {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        let len = (to - from) as u64;
+        let at = (from - start) as u64;
+        if crate::perf_flags::opt_async_copy()
+            && let Some(last) = self.queued.last_mut()
+            && let Some(arena) = last.arena
+            && last.at + last.len == at
+            && let Some(data) = self.staging.extend_current(arena, last.offset + last.len, len)
+        {
+            take(from, data, to - from);
+            last.len += len;
+            return Ok(());
+        }
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        take(from, data, to - from);
+        self.queued.push(Queued { buffer, offset, arena, at, len });
+        Ok(())
+    }
+}
+
+/// Calls `f(a, b)` for each sub-range of `[from, to)` outside `skip`
+/// (sorted and disjoint), with zero heap allocations.
+fn for_each_outside<E>(
+    from: usize,
+    to: usize,
+    skip: &[(usize, usize)],
+    mut f: impl FnMut(usize, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut at = from;
+    for &(a, b) in skip {
+        if b <= at {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
+        if a > at {
+            f(at, a)?;
+        }
+        at = at.max(b);
+        if at >= to {
+            return Ok(());
+        }
+    }
+    if at < to {
+        f(at, to)?;
+    }
+    Ok(())
+}
+
+/// Fast-path announcement for one stripe chunk `[chunk_from, chunk_to)` lying
+/// wholly inside shard `shard_idx`.
+fn written_in_shard(shard_idx: usize, start: usize, chunk_from: usize, chunk_to: usize, event: Event) {
+    let mut at = chunk_from;
+    let mut made: Option<Made> = None;
+    let mut refused = false;
+    loop {
+        let mut shard = SHARDS_ARRAY[shard_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let held = std::time::Instant::now();
+        let mut wanted: Option<(Want, usize)> = None;
+        let mut kept = 0usize;
+        let mut queued_any = false;
+        let Shard { queued: _, staging: _, cards_own, has_queued: _ } = &*shard;
+        // Fast path when no `cards_own` range overlaps `[at, chunk_to)`.
+        let overlaps_own = !cards_own.is_empty()
+            && cards_own.iter().any(|&(a, b)| a < chunk_to && b > at);
+        if !overlaps_own {
+            match shard.queue(start, at, chunk_to, &mut made) {
+                Ok(()) => {
+                    kept = chunk_to - at;
+                    queued_any = true;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, kept as u64);
+                }
+                Err(want) => {
+                    wanted = Some((want, at));
+                }
+            }
+        } else {
+            // Copy tiny sorted `cards_own` slice bounds inline (typically 2-4 entries)
+            // so we can borrow `&mut shard` inside `for_each_outside` with zero alloc.
+            let mut own_buf = [(0usize, 0usize); 16];
+            let own_n = shard.cards_own.len();
+            if own_n <= own_buf.len() {
+                own_buf[..own_n].copy_from_slice(&shard.cards_own);
+                let _ = for_each_outside(at, chunk_to, &own_buf[..own_n], |a, b| {
+                    match shard.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            queued_any = true;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            Ok(())
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            Err(())
+                        }
+                    }
+                });
+            } else {
+                let pieces = outside(at, chunk_to, &shard.cards_own);
+                for (a, b) in pieces {
+                    match shard.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            queued_any = true;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if queued_any && !shard.has_queued {
+            shard.has_queued = true;
+            SHARD_MASK.fetch_or(1u32 << shard_idx, Ordering::Release);
+        }
+        let passed = wanted.as_ref().map_or(chunk_to, |w| w.1) - at;
+        if kept < passed {
+            if !refused {
+                count(REFUSED, 1);
+                refused = true;
+            }
+            count(REFUSED + 1, (passed - kept) as u64);
+        }
+        drop(shard);
+        #[cfg(feature = "diagnostics")]
+        count(HELD_US, held.elapsed().as_micros() as u64);
+        drop(made.take());
+        let Some((want, next_at)) = wanted else { return };
+        match want.make() {
+            Some(m) => made = Some(m),
+            None => {
+                no_upload_memory();
+                return;
+            }
+        }
+        at = next_at;
+    }
+}
+
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -505,6 +689,7 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
+    let _rp = crate::recprof::span(crate::recprof::Op::HeapFeedWritten);
     if len == 0 || !on() {
         return;
     }
@@ -512,6 +697,24 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let use_sharded = crate::perf_flags::opt_heapfeed_fast() && !check_on() && stop != 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let use_sharded = crate::perf_flags::opt_heapfeed_fast() && stop != 0;
+    if use_sharded {
+        let from = address.max(start);
+        let to = end.min(stop);
+        let mut chunk_from = from;
+        while chunk_from < to {
+            let rel = chunk_from - start;
+            let stripe = rel >> STRIPE_SHIFT;
+            let stripe_end = start.saturating_add((stripe + 1) << STRIPE_SHIFT);
+            let chunk_to = to.min(stripe_end);
+            written_in_shard(stripe & (SHARDS - 1), start, chunk_from, chunk_to, event);
+            chunk_from = chunk_to;
+        }
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -606,7 +809,14 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    {
+        let mut f = feed();
+        f.cards_own.clone_from(&joined);
+    }
+    for s in &SHARDS_ARRAY {
+        let mut shard = s.0.lock().unwrap_or_else(|e| e.into_inner());
+        shard.cards_own.clone_from(&joined);
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1622,25 +1832,51 @@ fn lie_line(frames: f64) {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    SHARD_MASK.load(Ordering::Acquire) != 0 || QUEUED.load(Ordering::Acquire)
+}
+
+/// Drains all queued copies from legacy `FEED` (when non-empty) and all
+/// active shards for submission `number`.
+fn drain_queued(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let mut queued = Vec::new();
+    if QUEUED.load(Ordering::Acquire) {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        queued = std::mem::take(&mut feed.queued);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+    }
+    let mut mask = SHARD_MASK.swap(0, Ordering::AcqRel);
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let mut shard = SHARDS_ARRAY[s].0.lock().unwrap_or_else(|e| e.into_inner());
+        shard.has_queued = false;
+        let taken = std::mem::take(&mut shard.queued);
+        for q in &taken {
+            shard.staging.taken(q.arena, number);
+        }
+        drop(shard);
+        if queued.is_empty() {
+            queued = taken;
+        } else {
+            queued.extend(taken);
+        }
+    }
+    if queued.is_empty() {
+        return None;
+    }
+    let buffer = FED.get().map(|s| s.buffer.clone()).or_else(|| {
+        feed().heap.as_ref().map(|h| h.shadow.buffer.clone())
+    })?;
+    Some((queued, buffer))
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
-        return None;
-    }
+    let (queued, buffer) = drain_queued(number)?;
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1652,19 +1888,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
+    let Some((queued, buffer)) = drain_queued(number) else {
         return;
-    }
+    };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1685,6 +1911,63 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_each_outside_matches_vec_outside() {
+        let cases: &[(usize, usize, &[(usize, usize)])] = &[
+            (100, 200, &[]),
+            (100, 200, &[(0, 50), (250, 300)]),
+            (100, 200, &[(100, 200)]),
+            (100, 200, &[(50, 250)]),
+            (100, 200, &[(80, 120), (150, 170), (190, 220)]),
+            (100, 200, &[(110, 120), (120, 130), (180, 190)]),
+        ];
+        for &(from, to, skip) in cases {
+            let expected = outside(from, to, skip);
+            let mut got = Vec::new();
+            let res: Result<(), ()> = for_each_outside(from, to, skip, |a, b| {
+                got.push((a, b));
+                Ok(())
+            });
+            assert!(res.is_ok());
+            assert_eq!(got, expected, "mismatch for {from}..{to} skip {skip:?}");
+        }
+    }
+
+    #[test]
+    fn stripe_split_partitions_exact_bytes_and_maps_overlaps_to_same_shard() {
+        let start = 0x1000_0000usize;
+        let from = start + (1 << STRIPE_SHIFT) - 128;
+        let to = start + (3 << STRIPE_SHIFT) + 512;
+        let mut chunks = Vec::new();
+        let mut cur = from;
+        while cur < to {
+            let rel = cur - start;
+            let stripe = rel >> STRIPE_SHIFT;
+            let stripe_end = start + ((stripe + 1) << STRIPE_SHIFT);
+            let chunk_to = to.min(stripe_end);
+            chunks.push((stripe & (SHARDS - 1), cur, chunk_to));
+            cur = chunk_to;
+        }
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[0].1, from);
+        assert_eq!(chunks.last().unwrap().2, to);
+        for w in chunks.windows(2) {
+            assert_eq!(w[0].2, w[1].1);
+            assert_ne!(w[0].0, w[1].0);
+        }
+        // Any two accesses touching the same byte must land on the exact same shard.
+        for byte in [from, from + 127, from + 128, to - 1] {
+            let s1 = ((byte - start) >> STRIPE_SHIFT) & (SHARDS - 1);
+            let s2 = chunks.iter().find(|&&(_, a, b)| a <= byte && byte < b).unwrap().0;
+            assert_eq!(s1, s2);
         }
     }
 }

@@ -63,6 +63,8 @@ pub(crate) struct Staging {
     arenas: Vec<Arena>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// Bytes per upload arena (defaults to [`ARENA`]).
+    arena_bytes: u64,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -78,7 +80,11 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, arena_bytes: ARENA, name, made }
+    }
+
+    pub(crate) const fn with_arena(name: &'static str, made: fn(bool, u64), arena_bytes: u64) -> Staging {
+        Staging { arenas: Vec::new(), current: None, arena_bytes, name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -86,9 +92,10 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        let (name, made, arena_bytes) = (self.name, self.made, self.arena_bytes);
+        let max_piece = ARENA_PIECE_MOST.min(arena_bytes);
+        let want = |own| Want { len, own, arena_bytes, name, made };
+        if len > max_piece {
             return Err(want(true));
         }
         let piece = if crate::perf_flags::opt_async_copy() {
@@ -96,7 +103,7 @@ impl Staging {
         } else {
             len.max(1).next_multiple_of(16)
         };
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if self.current.is_none_or(|i| self.arenas[i].used + piece > arena_bytes) {
             let finished = crate::host::finished();
             let current = self.current;
             let free = self
@@ -128,7 +135,8 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        let max_piece = ARENA_PIECE_MOST.min(self.arena_bytes);
+        if len > max_piece {
             return Err(made);
         }
         self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
@@ -137,7 +145,7 @@ impl Staging {
         } else {
             len.max(1).next_multiple_of(16)
         };
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if self.current.is_none_or(|i| self.arenas[i].used + piece > self.arena_bytes) {
             self.current = Some(self.arenas.len() - 1);
         }
         Ok(self.cut_current(piece))
@@ -162,11 +170,12 @@ impl Staging {
     /// and it has room for `len` more bytes. Does not increment `waiting`
     /// because the caller coalesces this write into the existing queued copy.
     pub(crate) fn extend_current(&mut self, arena: usize, expected_offset: u64, len: u64) -> Option<*mut u8> {
-        if len == 0 || len > ARENA_PIECE_MOST || self.current != Some(arena) {
+        let max_piece = ARENA_PIECE_MOST.min(self.arena_bytes);
+        if len == 0 || len > max_piece || self.current != Some(arena) {
             return None;
         }
         let a = &mut self.arenas[arena];
-        if a.used != expected_offset || a.used + len > ARENA {
+        if a.used != expected_offset || a.used + len > self.arena_bytes {
             return None;
         }
         let at = a.used;
@@ -204,6 +213,7 @@ impl Staging {
 pub(crate) struct Want {
     len: u64,
     own: bool,
+    arena_bytes: u64,
     name: &'static str,
     made: fn(bool, u64),
 }
@@ -213,7 +223,7 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let bytes = if self.own { self.len } else { self.arena_bytes };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
