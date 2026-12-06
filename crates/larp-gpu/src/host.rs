@@ -2952,9 +2952,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     let mut freed = Vec::new();
     {
+        let spare_most = if crate::cardmem::tight_vram() { 32 << 20 } else { SPARE_MOST };
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);

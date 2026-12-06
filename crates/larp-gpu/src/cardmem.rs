@@ -262,9 +262,20 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+/// Whether the card's effective VRAM budget is tight (<= 8 GiB).
+pub(crate) fn tight_vram() -> bool {
+    const TIGHT: u64 = 8 << 30;
+    if let Some(f) = figures() {
+        return f.budget <= TIGHT;
+    }
+    let asked = ASKED.load(Relaxed);
+    asked != 0 && asked <= TIGHT
+}
+
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let limit = if f.budget <= (8 << 30) { f.budget / 10 * 6 } else { f.budget / 10 * 8 };
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= limit;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }

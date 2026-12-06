@@ -76,17 +76,32 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// Persistent sparse tile memory in the card's memory (`crate::sparse`).
+    CardTiles = 4,
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if matches!(self, Kind::Card | Kind::CardTiles) {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        }
+    }
+
+    fn heap_size(self) -> u64 {
+        if matches!(self, Kind::Card | Kind::CardTiles) && crate::cardmem::tight_vram() {
+            64 << 20
+        } else {
+            HEAP
+        }
     }
 }
 
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +110,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -109,7 +124,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; 5]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -120,7 +136,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -166,10 +182,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let heap_bytes = kind.heap_size();
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardTiles => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -194,14 +211,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_bytes);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_bytes);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_bytes > len {
+        free.insert(len, heap_bytes - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size: heap_bytes, free, free_bytes: heap_bytes - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -244,8 +261,12 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        let is_card = kind == Kind::Card as usize || kind == Kind::CardTiles as usize;
+        let drop_spare = is_card
+            && (crate::cardmem::tight_vram()
+                || crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (drop_spare || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None
@@ -253,8 +274,12 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        let place = if kind == Kind::Card as usize || kind == Kind::CardTiles as usize {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        };
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -442,6 +467,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
+    let kind = if kind == Kind::Card { Kind::CardTiles } else { kind };
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
