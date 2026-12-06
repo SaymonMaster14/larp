@@ -1948,7 +1948,6 @@ pub(crate) struct ForStreamline {
     /// motion left to the motion vectors, as Darner does).
     pub camera: bool,
     view: View,
-    earlier: View,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -2020,7 +2019,6 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
         vectors_size: inputs.vectors_size,
         camera,
         view,
-        earlier: earlier.unwrap_or(view),
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
         reset: inputs.reset || earlier.is_none(),
@@ -2032,33 +2030,60 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
 
 impl ForStreamline {
     /// Streamline's common constants of the frame. As Darner gives them
-    /// (which shows generated frames under Proton): the jitter in render
-    /// pixels as the title's upscaler takes it, and the motion vector scale
-    /// to normalised screen space (FidelityFX's scale over the vectors'
-    /// size).
+    /// (which shows generated frames clean): the jitter in render pixels as
+    /// the title's upscaler takes it, and the motion vector scale to
+    /// normalised screen space (FidelityFX's scale over the vectors' size).
+    /// The camera's motion is left to the motion vectors, which carry it
+    /// (`camera_motion_included` below): the clip-to-clip matrices stay the
+    /// identity and the camera stands at the origin, as Darner gives them.
+    /// Real camera matrices here ghosted every object's edge in the
+    /// generated frames (the camera's motion taken twice).
     pub(crate) fn constants(&self) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
-        let [right, up, forward, at] = self.view.axes();
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        // A left-handed projection in Streamline's layout (row vectors, rows
+        // as stored): depth 0 at the near plane and 1 at the far one, or
+        // reversed; a far plane past 1e30 is at infinity. The aspect is the
+        // render size's, as Darner's.
+        let (near, far) = (self.view.near, self.view.far);
+        let fov = self.view.fov;
+        let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
+        let y = 1.0 / (fov * 0.5).tan();
+        let x = y / aspect;
+        let infinite = !far.is_finite() || far > 1e30 || far <= near;
+        let (a, b) = match (infinite, self.depth_inverted) {
+            (false, false) => (far / (far - near), -near * far / (far - near)),
+            (false, true) => (near / (near - far), far * near / (far - near)),
+            (true, false) => (1.0, -near),
+            (true, true) => (0.0, near),
+        };
+        let to_clip = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+        // Its inverse by the matrix's shape: b is the planes' product over
+        // their distance, never 0 where a finite near plane was taken.
+        let from_clip = if b == 0.0 {
+            identity
+        } else {
+            [[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]]
+        };
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: single(&self.view.to_clip),
-            clip_to_camera_view: single(&self.view.from_clip),
+            camera_view_to_clip: to_clip,
+            clip_to_camera_view: from_clip,
             clip_to_lens_clip: identity,
-            clip_to_prev_clip: single(&self.view.clip_to_clip_of(&self.earlier)),
-            prev_clip_to_clip: single(&self.earlier.clip_to_clip_of(&self.view)),
+            clip_to_prev_clip: identity,
+            prev_clip_to_clip: identity,
             jitter_offset: self.jitter,
             mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32),
             camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: at,
-            camera_up: up,
-            camera_right: right,
-            camera_fwd: forward,
-            camera_near: self.view.near,
-            camera_far: self.view.far,
-            camera_fov: self.view.fov,
-            camera_aspect_ratio: self.view.aspect,
+            camera_pos: [0.0, 0.0, 0.0],
+            camera_up: [0.0, 1.0, 0.0],
+            camera_right: [1.0, 0.0, 0.0],
+            camera_fwd: [0.0, 0.0, 1.0],
+            camera_near: near,
+            camera_far: far,
+            camera_fov: fov,
+            camera_aspect_ratio: aspect,
             motion_vectors_invalid_value: 0.0,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
