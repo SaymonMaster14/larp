@@ -902,8 +902,8 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, mac, parse,
-        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, triggers,
+        DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, effect_off, mac,
+        parse, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1239,6 +1239,9 @@ mod host {
         let lightbar = configured_lightbar();
         let mut sent_lightbar = false;
         let mut write_failed = false;
+        // Clear any leftover adaptive-trigger resistance from a previous
+        // session before the title sets new effects (#1285).
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
@@ -1336,6 +1339,9 @@ mod host {
             bluetooth,
             "PlayStation pad disconnected"
         );
+        // Release adaptive triggers before closing the HID handle so resistance
+        // does not stick until the pad is power-cycled (#1285).
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
         lock().retain(|pad| pad.id != id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
@@ -1345,6 +1351,32 @@ mod host {
                 }
             }
             CloseHandle(handle);
+        }
+    }
+
+    /// Writes DualSense `effect_off` (mode `0x05`) on both triggers. No-op for
+    /// DualShock 4 or when output reports / write event are unavailable.
+    fn release_adaptive_triggers(
+        handle: HANDLE,
+        wrote: HANDLE,
+        kind: Sony,
+        bluetooth: bool,
+        output_len: usize,
+    ) {
+        if kind != Sony::DualSense || output_len == 0 || wrote.is_null() {
+            return;
+        }
+        let off = Triggers {
+            left: effect_off(),
+            right: effect_off(),
+        };
+        let report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None);
+        if !write(handle, wrote, &report) {
+            tracing::debug!(
+                pad = kind.name(),
+                bluetooth,
+                "DualSense adaptive-trigger release report did not go out"
+            );
         }
     }
 

@@ -72,7 +72,7 @@ impl Opt {
     fn when(&self, live: bool) -> When {
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
-                && std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") =>
+                && larp_gpu::hud_layout::virtual_hud() =>
             {
                 if larp_gpu::hud_layout::live() {
                     When::Reset
@@ -855,7 +855,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    let active = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
+                    let active = if larp_gpu::hud_layout::virtual_hud() {
                         larp_gpu::hud_layout::active_virtual_size()
                     } else {
                         None
