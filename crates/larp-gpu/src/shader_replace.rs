@@ -140,6 +140,7 @@ struct File {
     /// Whether the file's digest was wrong (zero: compiled without
     /// validation) and was set.
     digest_set: bool,
+    structured_shadow: bool,
     bindings: Vec<Binding>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
@@ -487,6 +488,9 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let structured_shadow = stage == "compute" && hash == "191ecaed66eea3b1"
+        && std::fs::read_to_string(path.with_extension("structured.blake3"))
+            .is_ok_and(|text| text.trim() == blake3::hash(&bytes).to_hex().as_str());
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -496,6 +500,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         path: path.to_owned(),
         bytes,
         digest_set,
+        structured_shadow,
         bindings,
         views: Vec::new(),
         heap: false,
@@ -654,7 +659,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
 /// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
 /// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
-fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
+fn skip_nvidia_shadow_oom(hash: &str, stage: &str, file: &File) -> bool {
     if stage != "compute" || hash != "191ecaed66eea3b1" {
         return false;
     }
@@ -662,6 +667,10 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
         Some("1") => return false,
         Some("0") => return true,
         _ => {}
+    }
+    // Older or separately replaced shaders cannot reuse the new shader's proof.
+    if file.structured_shadow {
+        return false;
     }
     let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
         return false;
@@ -681,10 +690,10 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if skip_nvidia_shadow_oom(hash, stage) {
+    let file = file(hash, stage)?;
+    if skip_nvidia_shadow_oom(hash, stage, file) {
         return None;
     }
-    let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {

@@ -166,11 +166,20 @@ fn replacements() {
             }
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            // A digest ties this implementation to the exact emitted DXIL.
+            let proof = (name == "191ecaed66eea3b1.compute").then(|| to.with_extension("structured.blake3"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+                && proof.as_ref().is_none_or(|path| modified(path) >= modified(&to))
+            {
                 continue;
             }
             if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })) {
                 failed.push(e);
+            } else if let Some(path) = proof {
+                let result = std::fs::read(&to).and_then(|bytes| std::fs::write(&path, blake3::hash(&bytes).to_hex().as_bytes()));
+                if let Err(e) = result {
+                    failed.push(format!("{}: {e}", path.display()));
+                }
             }
         }
     }
