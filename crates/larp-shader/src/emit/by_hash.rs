@@ -363,9 +363,19 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
+        // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
+}
+
+/// Whether the classifiers' packed tile flags are typed R32_UINT
+/// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
+fn classifier_uint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CLASSIFIER_UINT").is_some())
 }
 
 thread_local! {
