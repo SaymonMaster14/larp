@@ -1242,6 +1242,10 @@ pub fn boost_audio_thread(label: &str) -> bool {
         unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
     type AvSetMmThreadPriorityFn = unsafe extern "system" fn(HANDLE, i32) -> i32;
 
+    // The console's float mode: XMA/DSP/voice math decays into denormals as
+    // a session ages, and those get 10-100x slower without FTZ/DAZ.
+    super::placement::console_float_mode();
+
     let mut mmcss_ok = false;
     // SAFETY: System32 `avrt.dll` and documented MMCSS entry points. The task
     // handle is intentionally kept alive for the lifetime of this thread.
