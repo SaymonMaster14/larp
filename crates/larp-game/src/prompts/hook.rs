@@ -281,13 +281,13 @@ impl UiText {
     }
 }
 
-/// A copy of the movie at `memory`; `None` when its header does not name
+/// The uncompressed movie at `memory`; `None` when its header does not name
 /// an uncompressed movie of that length.
 ///
 /// # Safety
 ///
-/// `memory` names bytes the title holds readable for this call.
-unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
+/// `memory` names bytes the title holds readable and unchanged for `'a`.
+unsafe fn movie_slice<'a>(memory: &'a InMemory<'_>) -> Option<&'a [u8]> {
     let from = memory.address as *const u8;
     // SAFETY: the first bytes of the ones the title names; `InMemory`
     // names at least a header's worth.
@@ -295,24 +295,21 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     if !gfx::names_movie(&header, memory.len) {
         return None;
     }
-    let mut copy = Vec::with_capacity(memory.len);
-    // SAFETY: the title names these bytes, and the copy has room for them;
-    // they are copied, since the store reuses its buffer.
-    unsafe {
-        from.copy_to_nonoverlapping(copy.as_mut_ptr(), memory.len);
-        copy.set_len(memory.len);
-    }
-    Some(copy.into_boxed_slice())
+    // SAFETY: `InMemory::parse` ensures `memory.address != 0` and
+    // `memory.len <= LARGEST_MOVIE_BYTES`, and the caller guarantees the
+    // bytes stay readable and unchanged for `'a`.
+    Some(unsafe { std::slice::from_raw_parts(from, memory.len) })
 }
 
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
-/// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+/// that cannot be drawn is remembered, and not tried again. Only copies
+/// `original` onto the heap if it needs to be stored in [`KEPT`].
+fn redrawn(original: &[u8]) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original)
+            .find(|drawn| drawn.original.as_ref() == original)
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -320,7 +317,11 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         if let Some(redrawn) = drawn_before(&kept) {
             return Some(redrawn);
         }
-        if kept.refused.contains(&original) {
+        if kept
+            .refused
+            .iter()
+            .any(|refused| refused.as_ref() == original)
+        {
             return None;
         }
         if kept.drawn.len() >= MOST_DRAWN {
@@ -332,7 +333,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
     let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
+    let warning = match style.redraw(original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -340,7 +341,10 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                 return Some(redrawn);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn {
+                original: Box::from(original),
+                redrawn,
+            });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
@@ -359,8 +363,13 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
-        kept.refused.push(original);
+    if kept.refused.len() < MOST_DRAWN
+        && !kept
+            .refused
+            .iter()
+            .any(|refused| refused.as_ref() == original)
+    {
+        kept.refused.push(Box::from(original));
     }
     drop(kept);
     warn_once(warning);
@@ -374,8 +383,8 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 ///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
-    // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    // SAFETY: forwarded from the caller; the slice does not outlive this call.
+    let redrawn = unsafe { movie_slice(memory) }.and_then(redrawn);
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     let Some(redrawn) = redrawn else {

@@ -34,11 +34,26 @@ pub(crate) use imp::{apply, apply_for_setting};
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicI8, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     use windows_sys::core::w;
+
+    const UNSET: i8 = -1;
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    static LAST_DARK: AtomicI8 = AtomicI8::new(UNSET);
+
+    fn mode() -> Mode {
+        *MODE.get_or_init(|| {
+            let setting = std::env::var("LARP_DARK_TITLE")
+                .or_else(|_| std::env::var("DARNER_DARK_TITLE"))
+                .ok();
+            Mode::parse(setting.as_deref())
+        })
+    }
 
     fn apps_use_light_theme() -> Option<u32> {
         let mut value = 0u32;
@@ -57,13 +72,19 @@ mod imp {
         (status == 0).then_some(value)
     }
 
-    pub(crate) fn apply(hwnd: HWND) {
-        let setting = std::env::var("LARP_DARK_TITLE")
-            .or_else(|_| std::env::var("DARNER_DARK_TITLE"))
-            .ok();
-        let Some(dark) = wants_dark(Mode::parse(setting.as_deref()), apps_use_light_theme()) else {
+    fn resolve_dark(m: Mode) -> Option<bool> {
+        let light_theme = (m == Mode::Auto).then(apps_use_light_theme).flatten();
+        wants_dark(m, light_theme)
+    }
+
+    fn apply_inner(hwnd: HWND, skip_unchanged: bool) {
+        let Some(dark) = resolve_dark(mode()) else {
             return;
         };
+        let state = i8::from(dark);
+        if skip_unchanged && LAST_DARK.load(Ordering::Relaxed) == state {
+            return;
+        }
         let value = i32::from(dark);
         let ok = unsafe {
             let set = |attribute: u32| {
@@ -74,6 +95,7 @@ mod imp {
         if !ok {
             return;
         }
+        LAST_DARK.store(state, Ordering::Relaxed);
         unsafe {
             wm::SetWindowPos(
                 hwnd,
@@ -92,8 +114,12 @@ mod imp {
         tracing::debug!(dark, "title bar theme applied");
     }
 
+    pub(crate) fn apply(hwnd: HWND) {
+        apply_inner(hwnd, false);
+    }
+
     pub(crate) fn apply_for_setting(hwnd: HWND, lparam: LPARAM) {
-        if lparam == 0 {
+        if lparam == 0 || mode() == Mode::Off {
             return;
         }
         let ptr = lparam as *const u16;
@@ -104,7 +130,7 @@ mod imp {
             }
             let slice = std::slice::from_raw_parts(ptr, len);
             if slice.iter().copied().eq("ImmersiveColorSet".encode_utf16()) {
-                apply(hwnd);
+                apply_inner(hwnd, true);
             }
         }
     }

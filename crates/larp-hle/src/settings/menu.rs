@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -31,8 +32,16 @@ pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
 
+static LAST_FROM_PAD: AtomicBool = AtomicBool::new(false);
+static SWALLOW: AtomicBool = AtomicBool::new(false);
+static TRIGGER_HELD: AtomicBool = AtomicBool::new(false);
+
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
+    LAST_FROM_PAD.store(pad, Ordering::Relaxed);
+    if !super::menu_open() {
+        return;
+    }
     if let Some(s) = state().as_mut() {
         s.menu.look.pad = pad;
     }
@@ -257,6 +266,13 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    if !super::menu_open()
+        && !SWALLOW.load(Ordering::Acquire)
+        && (held & (TOGGLE | FIRST_PERSON)) == 0
+        && !TRIGGER_HELD.load(Ordering::Acquire)
+    {
+        return false;
+    }
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -272,6 +288,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                 s.menu.rebind = Some(rb);
             }
             s.menu.held = held;
+            TRIGGER_HELD.store((held & (TOGGLE | FIRST_PERSON)) != 0, Ordering::Release);
             return true;
         }
         // Prefer a side/middle mouse button click or non-modifier keyboard key
@@ -291,6 +308,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = true;
             s.menu.held = held;
+            TRIGGER_HELD.store((held & (TOGGLE | FIRST_PERSON)) != 0, Ordering::Release);
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
@@ -339,14 +357,17 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if !anything {
             s.menu.rebind_swallow = false;
             s.menu.held = 0;
+            TRIGGER_HELD.store(false, Ordering::Release);
         } else {
             s.menu.held = held;
+            TRIGGER_HELD.store((held & (TOGGLE | FIRST_PERSON)) != 0, Ordering::Release);
         }
         return true;
     }
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    TRIGGER_HELD.store((held & (TOGGLE | FIRST_PERSON)) != 0, Ordering::Release);
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -361,8 +382,10 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            s.menu.look.pad = LAST_FROM_PAD.load(Ordering::Relaxed);
             super::set_menu_open(true);
             s.menu.swallow = false;
+            SWALLOW.store(false, Ordering::Release);
             show(s);
         }
         return true;
@@ -372,6 +395,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             return true;
         }
         s.menu.swallow = false;
+        SWALLOW.store(false, Ordering::Release);
         return false;
     }
     let now = Instant::now();
@@ -408,6 +432,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
+    SWALLOW.store(true, Ordering::Release);
     overlay::hide();
 }
 

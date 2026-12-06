@@ -53,6 +53,9 @@ const ZERO_BUDGET: u64 = 1 << 30;
 /// The answers a remembered region gives before it is forgotten, so that a
 /// region freed or protected meanwhile does not stay writable for long.
 const REGION_USES: u32 = 4096;
+/// The writable regions each thread remembers, avoiding `VirtualQuery`
+/// cache thrashing.
+const REGION_SLOTS: usize = 16;
 /// The lengths a `clwb` with a memory operand can have.
 const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
 /// The bytes left in the faulting instruction's page from which the caller
@@ -398,14 +401,14 @@ fn zero_loop_run(rax: u64, limit: u64, max: u64) -> Run {
 #[derive(Debug, Clone, Copy)]
 struct Regions {
     /// Start, end, answers left (0: the slot is empty).
-    slots: [(u64, u64, u32); 4],
+    slots: [(u64, u64, u32); REGION_SLOTS],
     /// The slot the next region takes.
     next: usize,
 }
 
 impl Regions {
     const EMPTY: Regions = Regions {
-        slots: [(0, 0, 0); 4],
+        slots: [(0, 0, 0); REGION_SLOTS],
         next: 0,
     };
 

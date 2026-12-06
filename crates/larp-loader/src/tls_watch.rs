@@ -87,6 +87,12 @@ const COUNT_MAX: usize = 0xf_ffff;
 /// The dynamic TLS slot holding each thread's state; set when the handler
 /// is installed.
 static SLOT: OnceLock<u32> = OnceLock::new();
+/// Whether the watch is opted in via `LARP_TLS_WATCH=1`.
+static ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn enabled() -> bool {
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_TLS_WATCH").is_some_and(|v| v == "1"))
+}
 
 static THREADS_ARMED: AtomicU32 = AtomicU32::new(0);
 static THREADS_NOT_SET: AtomicU32 = AtomicU32::new(0);
@@ -124,8 +130,12 @@ pub fn tls_watch_counts() -> TlsWatchCounts {
 }
 
 /// Installs the exception handler, at the head of the vectored list; call
-/// before any thread arms. Without a free TLS slot nothing is watched.
+/// before any thread arms. Without `LARP_TLS_WATCH=1` or a free TLS slot
+/// nothing is watched.
 pub(crate) fn install() {
+    if !enabled() {
+        return;
+    }
     // SAFETY: allocates a TLS index of the process.
     let slot = unsafe { TlsAlloc() };
     if slot == TLS_OUT_OF_INDEXES {
@@ -200,9 +210,13 @@ fn debug_registers() -> Option<Aligned16> {
     }
 }
 
-/// Watches the three words of this thread's title block, if the title has a
-/// block on it; reports a thread whose registers do not take.
+/// Watches the three words of this thread's title block, if opted in via
+/// `LARP_TLS_WATCH=1` and the title has a block on it; reports a thread
+/// whose registers do not take.
 pub(crate) fn arm_this_thread() {
+    if !enabled() {
+        return;
+    }
     let Some(&slot) = SLOT.get() else { return };
     let Some(block) = title_block() else { return };
     let targets = WORDS.map(|word| (block + word) as u64);
@@ -257,6 +271,9 @@ pub(crate) fn arm_this_thread() {
 }
 
 unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
+    if !ENABLED.get().copied().unwrap_or(false) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
     if record.ExceptionCode != EXCEPTION_SINGLE_STEP {
@@ -338,6 +355,9 @@ fn log_small(word: usize, value: u64, context: &CONTEXT) {
 /// For a crash report at the title's assertion, on the asserting thread:
 /// what the watch saw of this thread's words in `block`.
 pub(crate) fn at_assertion(block: usize) -> String {
+    if !enabled() {
+        return "  TLS write watch: disabled (set LARP_TLS_WATCH=1 to enable)".into();
+    }
     let Some(&slot) = SLOT.get() else {
         return "  TLS write watch: not installed".into();
     };

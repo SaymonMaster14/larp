@@ -7,7 +7,7 @@
 //! Administrator).
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use super::State;
 use super::menu;
@@ -93,24 +93,27 @@ pub(super) fn name(text: &'static str) -> &'static str {
 
 /// The `controls.ini` the layer reads: the first of its places that is
 /// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
-fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
-    }
-    let exe = std::env::current_exe().ok();
-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
-        places.push(root.join("controls.ini"));
-        places.push(root.join("data").join("7952987A").join("controls.ini"));
-    }
-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
-    places.extend(beside.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        places.push(cwd.join("controls.ini"));
-    }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
+fn controls_path() -> &'static PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let mut places = Vec::new();
+        if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
+            && !p.trim().is_empty()
+        {
+            places.push(PathBuf::from(p.trim()));
+        }
+        let exe = std::env::current_exe().ok();
+        if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
+            places.push(root.join("controls.ini"));
+            places.push(root.join("data").join("7952987A").join("controls.ini"));
+        }
+        let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
+        places.extend(beside.clone());
+        if let Ok(cwd) = std::env::current_dir() {
+            places.push(cwd.join("controls.ini"));
+        }
+        places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
+    })
 }
 
 fn controls_value(key: &str) -> Option<String> {

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use larp_game::settings::{Page, When};
 
@@ -839,9 +839,13 @@ pub(super) fn show(s: &State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
+    static GDI_OK: OnceLock<bool> = OnceLock::new();
+    if matches!(GDI_OK.get(), Some(false)) {
+        return false;
+    }
     let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
+    // Probe GDI capability once rather than rasterizing 320x180 on every key press.
+    if !*GDI_OK.get_or_init(|| paint(&v, 320, 180).is_some()) {
         return false;
     }
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));

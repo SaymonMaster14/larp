@@ -206,21 +206,34 @@ impl ConvolutionState {
 
         fft(&mut self.fft_buf, false);
 
-        let head_offset = self.ring_head * HALF_BINS;
+        let head = self.ring_head;
+        let head_offset = head * HALF_BINS;
         self.ring[head_offset..head_offset + HALF_BINS]
             .copy_from_slice(&self.fft_buf[..HALF_BINS]);
 
-        self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
-        for k in 0..self.num_partitions {
-            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
-            let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
-            let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
-            for b in 0..HALF_BINS {
-                x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
+        let split = head_offset + HALF_BINS;
+        let (ring_first, ring_second) = self.ring.split_at(split);
+        let (ir_first, ir_second) = self.ir_partitions.split_at(split);
+
+        let acc = &mut self.fft_buf[..HALF_BINS];
+        acc.fill(Complex::ZERO);
+        for (ring_slice, ir_slice) in [(ring_first, ir_first), (ring_second, ir_second)] {
+            for (x_part, ir_part) in ring_slice
+                .chunks_exact(HALF_BINS)
+                .rev()
+                .zip(ir_slice.chunks_exact(HALF_BINS))
+            {
+                for ((dst, &x), &ir) in acc.iter_mut().zip(x_part).zip(ir_part) {
+                    x.mul_add_to(ir, dst);
+                }
             }
         }
 
-        self.ring_head = (self.ring_head + 1) % self.num_partitions;
+        self.ring_head = if head + 1 == self.num_partitions {
+            0
+        } else {
+            head + 1
+        };
 
         self.fft_buf[HALF_BINS] = Complex::ZERO;
         for b in 1..HALF_BINS {

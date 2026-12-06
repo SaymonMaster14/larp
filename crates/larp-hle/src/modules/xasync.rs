@@ -10,11 +10,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Once};
+use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -149,49 +149,195 @@ impl Port {
     }
 }
 
+struct PoolState {
+    tasks: VecDeque<Task>,
+    idle: usize,
+    notified: usize,
+    spawning: usize,
+}
+
 /// The thread pool behind thread-pool ports: idle workers are reused, and a
 /// new one starts whenever more tasks wait than workers idle, so a callback
 /// that blocks on another never starves it. Workers stay for reuse.
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<Task>, usize)>,
+    state: Mutex<PoolState>,
     ready: Condvar,
 }
 
 static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
+    state: Mutex::new(PoolState {
+        tasks: VecDeque::new(),
+        idle: 0,
+        notified: 0,
+        spawning: 0,
+    }),
     ready: Condvar::new(),
 };
 
 impl Pool {
     fn submit(&'static self, task: Task) {
         let mut state = lock(&self.state);
-        state.0.push_back(task);
-        if state.0.len() > state.1 {
-            std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
-                super::placement::title_thread();
-                self.work()
-            });
-        } else {
-            self.ready.notify_one();
+        state.tasks.push_back(task);
+        let waking = state.notified + state.spawning;
+        if state.tasks.len() > waking {
+            if state.idle > state.notified {
+                state.notified += 1;
+                self.ready.notify_one();
+            } else {
+                state.spawning += 1;
+                std::thread::spawn(move || {
+                    larp_tracy::thread_name("xasync: worker");
+                    super::placement::title_thread();
+                    self.work(true)
+                });
+            }
         }
     }
 
-    fn work(&self) {
+    fn work(&self, spawned: bool) {
         let mut state = lock(&self.state);
+        if spawned {
+            state.spawning -= 1;
+        }
         loop {
-            while state.0.is_empty() {
-                state.1 += 1;
+            while state.tasks.is_empty() {
+                state.idle += 1;
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+                state.idle -= 1;
+                state.notified = state.notified.saturating_sub(1);
             }
-            let task = state.0.pop_front();
+            let task = state.tasks.pop_front();
             drop(state);
             if let Some(task) = task {
                 task.run(false);
             }
             state = lock(&self.state);
+        }
+    }
+}
+
+struct DelayedTask {
+    due: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    task: Task,
+}
+
+impl PartialEq for DelayedTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.due == other.due && self.seq == other.seq
+    }
+}
+
+impl Eq for DelayedTask {}
+
+impl PartialOrd for DelayedTask {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DelayedTask {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .due
+            .cmp(&self.due)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+/// Shared background timer for delayed queue submissions.
+struct Timer {
+    heap: Mutex<(BinaryHeap<DelayedTask>, u64)>,
+    ready: Condvar,
+    started: Once,
+}
+
+static TIMER: Timer = Timer {
+    heap: Mutex::new((BinaryHeap::new(), 0)),
+    ready: Condvar::new(),
+    started: Once::new(),
+};
+
+impl Timer {
+    fn schedule(&'static self, due: Instant, queue: Arc<Queue>, port: u32, task: Task) -> HRESULT {
+        self.started.call_once(|| {
+            std::thread::spawn(move || {
+                larp_tracy::thread_name("xasync: timer");
+                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
+                super::placement::title_thread();
+                self.run();
+            });
+        });
+        let mut state = lock(&self.heap);
+        if queue.terminated.load(Ordering::Acquire) {
+            return E_ABORT;
+        }
+        let seq = state.1;
+        state.1 = seq.wrapping_add(1);
+        let wake = state.0.peek().is_none_or(|top| due < top.due);
+        state.0.push(DelayedTask {
+            due,
+            seq,
+            queue,
+            port,
+            task,
+        });
+        if wake {
+            self.ready.notify_one();
+        }
+        S_OK
+    }
+
+    fn cancel(&self, queue: &Arc<Queue>) {
+        if !self.started.is_completed() {
+            return;
+        }
+        let mut canceled = Vec::new();
+        {
+            let mut state = lock(&self.heap);
+            let items = std::mem::take(&mut state.0).into_vec();
+            let mut kept = Vec::with_capacity(items.len());
+            for item in items {
+                if Arc::ptr_eq(&item.queue, queue) {
+                    canceled.push(item.task);
+                } else {
+                    kept.push(item);
+                }
+            }
+            state.0 = BinaryHeap::from(kept);
+        }
+        for task in canceled {
+            task.run(true);
+        }
+    }
+
+    fn run(&self) {
+        let mut state = lock(&self.heap);
+        loop {
+            let Some(top) = state.0.peek() else {
+                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if top.due > now {
+                let timeout = top.due.saturating_duration_since(now);
+                let (guard, _) = self
+                    .ready
+                    .wait_timeout(state, timeout)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                continue;
+            }
+            let Some(item) = state.0.pop() else {
+                continue;
+            };
+            drop(state);
+            if !item.queue.terminated.load(Ordering::Acquire) {
+                item.queue.deliver(item.port, item.task);
+            }
+            state = lock(&self.heap);
         }
     }
 }
@@ -222,16 +368,14 @@ impl Queue {
         }
         if delay_ms == 0 {
             self.deliver(port, task);
+            S_OK
         } else {
-            let queue = self.clone();
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                queue.deliver(port, task);
-            });
+            let Some(due) = Instant::now().checked_add(Duration::from_millis(u64::from(delay_ms)))
+            else {
+                return S_OK;
+            };
+            TIMER.schedule(due, self.clone(), port, task)
         }
-        S_OK
     }
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
@@ -389,6 +533,7 @@ pub fn XTaskQueueTerminate(
         return E_INVALIDARG;
     };
     queue.terminated.store(true, Ordering::Release);
+    TIMER.cancel(&queue);
     for port in &queue.ports {
         let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
         // Dispatches waiting on this queue end: nothing more will come.

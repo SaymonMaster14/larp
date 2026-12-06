@@ -4,7 +4,8 @@
 //! (`files`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
@@ -119,9 +120,105 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
     u64::MAX
 }
 
+struct Watch(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Win32 change-notification handles can be waited on, reset, and
+// closed from any thread; `Watch` is only accessed under `USED_CACHE`.
+unsafe impl Send for Watch {}
+
+impl Watch {
+    fn new(dir: &Path) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindFirstChangeNotificationW,
+        };
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        // SAFETY: NUL-terminated path; `bWatchSubtree = 1` watches the tree.
+        let handle = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 1, filter) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    /// Returns `Ok(false)` if unchanged, `Ok(true)` if changed (and re-armed
+    /// before the caller re-walks), or `Err(())` if the watch is broken.
+    fn poll_and_rearm(&self) -> Result<bool, ()> {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::Storage::FileSystem::FindNextChangeNotification;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: `self.0` is a valid change-notification handle.
+        match unsafe { WaitForSingleObject(self.0, 0) } {
+            WAIT_TIMEOUT => Ok(false),
+            WAIT_OBJECT_0 => {
+                // SAFETY: `self.0` is a valid change-notification handle.
+                if unsafe { FindNextChangeNotification(self.0) } != 0 {
+                    Ok(true)
+                } else {
+                    Err(())
+                }
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `FindFirstChangeNotificationW`.
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0);
+        }
+    }
+}
+
+struct UsedCache {
+    dir: PathBuf,
+    used: u64,
+    watch: Watch,
+}
+
+static USED_CACHE: Mutex<Option<UsedCache>> = Mutex::new(None);
+
+fn cached_used_bytes(dir: &Path) -> u64 {
+    if dir.as_os_str().is_empty() {
+        return 0;
+    }
+    let mut cache = USED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.as_mut()
+        && entry.dir == dir
+    {
+        match entry.watch.poll_and_rearm() {
+            Ok(false) => return entry.used,
+            Ok(true) => {
+                entry.used = used_bytes(dir);
+                return entry.used;
+            }
+            Err(()) => *cache = None,
+        }
+    }
+    let Some(watch) = Watch::new(dir) else {
+        *cache = None;
+        return used_bytes(dir);
+    };
+    let used = used_bytes(dir);
+    *cache = Some(UsedCache {
+        dir: dir.to_path_buf(),
+        used,
+        watch,
+    });
+    used
+}
+
 fn space() -> SpaceInfo {
     let title = runtime::title();
-    let used = used_bytes(&title.storage);
+    let used = cached_used_bytes(&title.storage);
     let free = title.storage_bytes.saturating_sub(used);
     SpaceInfo {
         // Writable now: the quota's rest, as far as the host disk allows.

@@ -121,9 +121,11 @@ mod imp {
 
     fn module(dll: &str) -> Option<usize> {
         let key = dll.to_ascii_lowercase();
-        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&m) = cache.get(&key) {
-            return Some(m);
+        {
+            let cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&m) = cache.get(&key) {
+                return Some(m);
+            }
         }
         let name = CString::new(key.as_str()).ok()?;
         // System32 only: never pick up a same-named DLL from the current folder or PATH.
@@ -135,6 +137,10 @@ mod imp {
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         } as usize;
-        (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+        if handle == 0 {
+            return None;
+        }
+        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        Some(*cache.entry(key).or_insert(handle))
     }
 }

@@ -343,12 +343,15 @@ pub(super) fn set_levels(left: f32, right: f32) {
 /// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
 /// when `DARNER_DS_TRIGGER_RUMBLE=wall`.
 fn vibration(level: f32) -> Trigger {
+    static WALL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("DARNER_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall")
+    });
     if level <= 0.0 {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
-    if std::env::var("DARNER_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
+    if *WALL {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
