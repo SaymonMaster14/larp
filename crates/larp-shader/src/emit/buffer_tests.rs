@@ -190,6 +190,15 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
+        build_cs_with_table_entry(body, heap, None, |_| {})
+    }
+
+    fn build_cs_with_table_entry(
+        body: &[u32],
+        heap: bool,
+        extra_uav: Option<u32>,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
@@ -236,6 +245,9 @@ mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
+        if let Some(table_offset_dwords) = extra_uav {
+            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+        }
         if heap {
             native.layout.push(RootParam {
                 root: RootType::ResourceHeap,
@@ -266,6 +278,7 @@ mod gpu {
             mesh_stride: 0,
         })
         .expect("lower");
+        check(&l);
         let shader = HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,
@@ -295,6 +308,35 @@ mod gpu {
         let mut body = buffer_store_dword(1, 8, 0).to_vec();
         body.extend(mtbuf(op, 0, 8, format));
         build_valu_cs(&body)
+    }
+
+    #[test]
+    fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let _lowering = enter_lowering(Lowering {
+            uint_buffer: Some((4, 480)),
+            ..Lowering::default()
+        });
+        for (dword, format, ty) in [(480, 0x105, "i32"), (484, 0x409, "f32")] {
+            let mut body = vec![vop1(0x001, 5, 128)]; // element 0
+            let mut descriptor = s_load_dwordx4(12, 4);
+            descriptor[1] |= dword * 4;
+            body.extend(descriptor);
+            body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+            body.extend(mubuf(0x00, 0, 5, 12, true, 0));
+            // Put the next descriptor inside the same declared UAV range; it is not the UINT view.
+            build_cs_with_table_entry(&body, false, Some(480), |lowered| {
+                assert_eq!(
+                    lowered.typed_buffer_accesses,
+                    [
+                        (format!("dx.op.bufferStore.{ty}"), [0x100a, format], Some(15)),
+                        (format!("dx.op.bufferLoad.{ty}"), [0x100a, format], None),
+                    ],
+                    "table dword {dword}"
+                );
+            });
+        }
     }
 
     /// One GPU test at a time (several at once on WARP have hung or
