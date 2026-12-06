@@ -940,6 +940,18 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
+/// Saves whether W/S should drive the vehicle throttle and brake. The hook
+/// reads this preference at title startup, so the setting takes effect after a restart.
+pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.keyboard_driving = on;
+        let val = if on { "1" } else { "0" };
+        s.entries
+            .insert("keyboard_driving".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
+    })
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
@@ -1000,7 +1012,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     })
 }
 
-fn default_controls_ini_text() -> String {
+fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
         "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
@@ -1008,6 +1020,10 @@ fn default_controls_ini_text() -> String {
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
         "vehicle_auto_center = 1".to_owned(),
+        format!(
+            "keyboard_driving = {}",
+            if keyboard_driving { "1" } else { "0" }
+        ),
     ];
     for m in CONTROLS {
         lines.push(format!("{} = {}", m.key, m.default_text));
@@ -1019,11 +1035,7 @@ fn default_controls_ini_text() -> String {
 
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        let mut text = default_controls_ini_text();
-        if s.keyboard_driving {
-            text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
-        }
-        s.raw_text = text;
+        s.raw_text = default_controls_ini_text(s.keyboard_driving);
         s.entries = parse_ini_text(&s.raw_text);
         s.sens = 1.0;
         s.invert_y = false;
@@ -1035,10 +1047,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 
 pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        let mut text = default_controls_ini_text();
-        if s.keyboard_driving {
-            text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
-        }
+        let mut text = default_controls_ini_text(s.keyboard_driving);
         text = upsert_ini_key(&text, "crouch", &["ls"], "Shift");
         text = upsert_ini_key(&text, "sprint", &["a"], "Ctrl");
         s.raw_text = text;
@@ -1778,6 +1787,17 @@ mod tests {
         assert_eq!(map.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(map.get("jump").map(String::as_str), Some("E"));
         assert_eq!(map.get("sprint").map(String::as_str), Some("LSHIFT"));
+    }
+
+    #[test]
+    fn reset_controls_text_preserves_keyboard_driving_on_and_off() {
+        for (enabled, expected) in [(false, "0"), (true, "1")] {
+            let parsed = parse_ini_text(&default_controls_ini_text(enabled));
+            assert_eq!(
+                parsed.get("keyboard_driving").map(String::as_str),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

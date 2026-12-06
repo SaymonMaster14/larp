@@ -33,6 +33,40 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Writes a standard uncompressed (Store) ZIP file containing `(name, bytes)` entries.
+/// The text of a log or settings file whatever its encoding: UTF-16 by its
+/// byte order mark (LE or BE), UTF-8 without its mark, and anything else as
+/// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
+/// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
+/// in U+FFFD for it.
+fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        let mut text: String = char::decode_utf16(words)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect();
+        if !rest.len().is_multiple_of(2) {
+            text.push('\u{FFFD}');
+        }
+        text
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Adds the file at `path`, decoded ([`decode_text`]) and redacted
+/// ([`sanitize_text`]), to `entries` as `zip_name`; a file that cannot be
+/// read is left out.
+fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+    if let Ok(bytes) = fs::read(path) {
+        let clean = sanitize_text(&decode_text(&bytes));
+        entries.push((zip_name, clean.into_bytes()));
+    }
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
@@ -107,12 +141,7 @@ pub fn run() -> Result<()> {
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add_file = |zip_name: String, path: &Path| {
-        if let Ok(text) = fs::read_to_string(path) {
-            let clean = sanitize_text(&text);
-            entries.push((zip_name, clean.into_bytes()));
-        }
-    };
+    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 1. logs\*.log beside larp
     for dir in [root.join("logs"), bin_dir.join("logs")] {
@@ -175,4 +204,62 @@ pub fn run() -> Result<()> {
     let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
     println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::{add_text_file, decode_text};
+
+    /// A play.log written as UTF-16 LE (with its byte order mark) goes into
+    /// the zip, decoded, with the profile path in it redacted. It was left
+    /// out before: `fs::read_to_string` refused it and nothing said so.
+    #[test]
+    fn a_utf16_play_log_is_included_and_redacted() {
+        let user = std::env::var("USERNAME").expect("USERNAME, which the redaction reads");
+        assert!(user.len() >= 2, "a USERNAME the redaction acts on");
+        let text = format!(r"INFO mods: C:\Users\{user}\Larp\bin\larp.exe")
+            + "\r\nERROR device removed\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let dir = std::env::temp_dir().join(format!("larp-ziplogs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).expect("the log written");
+        let mut entries = Vec::new();
+        add_text_file(&mut entries, "logs/play.log".to_owned(), &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1, "the log is in the zip");
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert_eq!(
+            got,
+            r"INFO mods: C:\Users\<user>\Larp\bin\larp.exe".to_owned()
+                + "\r\nERROR device removed\r\n"
+        );
+    }
+
+    #[test]
+    fn every_encoding_decodes() {
+        let be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("é ok".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(decode_text(&be), "é ok", "UTF-16 BE");
+        // Cut off after an odd byte, and a lone surrogate: each a U+FFFD.
+        assert_eq!(
+            decode_text(&[0xFF, 0xFE, b'o', 0, b'k', 0, b'!']),
+            "ok\u{FFFD}"
+        );
+        assert_eq!(decode_text(&[0xFF, 0xFE, 0x00, 0xD8, b'a', 0]), "\u{FFFD}a");
+        assert_eq!(
+            decode_text(b"\xEF\xBB\xBFkey = 1"),
+            "key = 1",
+            "UTF-8 without its mark"
+        );
+        assert_eq!(decode_text("plain é".as_bytes()), "plain é");
+        // A code-page byte (0xE9, é in Windows-1252) is replaced, the rest kept.
+        assert_eq!(
+            decode_text(b"caf\xE9 crash at +0x19f4f58"),
+            "caf\u{FFFD} crash at +0x19f4f58"
+        );
+    }
 }

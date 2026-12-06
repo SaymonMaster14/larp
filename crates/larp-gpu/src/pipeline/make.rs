@@ -13,7 +13,7 @@
 //! list, and the title creates its second batch 23 s before its world)
 //! asks for it ahead of the queue and waits ([`ready`]).
 //!
-//! A graphics pipeline made before any draw asked for it is released as
+//! By default, a graphics pipeline made before any draw asked for it is released as
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
 //! refused the one it had, and the first draw with it makes it again from
@@ -21,7 +21,8 @@
 //! alive, each of the 95,000 held its own cache of the driver's code and
 //! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
 //! one run, the size of the blobs on disk), for the few thousand a
-//! session draws with.
+//! session draws with. Set `keep_graphics_pipelines = on` or
+//! `LARP_KEEP_GRAPHICS_PIPELINES=1` to retain those pipelines through first use.
 //!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
@@ -151,19 +152,17 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // In resident mode an existing blob must still become a live D3D12
+        // object during warmup, including for a quad-mask variant. Graphics
+        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
+        // are also kept resident unless opted out or Windows commit headroom is low.
+        let compute = self.computes();
+        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let keep_resident = compute || keep_graphics_pipelines() || keep_drawn;
+        let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
-            let released = {
-                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-                if !asked {
-                    self.warmed.store(true, Ordering::Relaxed);
-                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-                }
-                !asked
-            };
-            if released {
+            if self.release_if_unasked(keep_resident) {
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
@@ -171,19 +170,12 @@ impl Pending {
             }
             made = host();
         }
-        let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
-            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-            }
-            asked
-        };
-        if keep {
+        if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if keep_drawn && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+                refresh_drawn_commit_guard();
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -204,6 +196,25 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// Leaves a disk-warmed pipeline available to be queued by its first
+    /// draw. An ask racing the warmup observes this change under QUEUE.
+    pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
+        if keep_resident {
+            return false;
+        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+            return false;
+        }
+        self.warmed.store(true, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        true
+    }
+
+    pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
+        !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
     }
 
     /// Whether it is a compute pipeline.
@@ -305,7 +316,140 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
 }
 
-/// Graphics pipelines kept for the draws that asked for them, compute
+static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
+
+// The resident gameplay run reached about 65 GiB of process private commit.
+// Warn about comparable workloads at startup without imposing a hard limit.
+const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
+const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+/// Stop retaining additional previously-drawn graphics pipelines once Windows
+/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
+const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
+const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+
+static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn keep_drawn_pipelines_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let preload = std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0");
+        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+    })
+}
+
+fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
+    headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+}
+
+fn refresh_drawn_commit_guard() {
+    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(commit) = SystemCommit::sample()
+        && drawn_commit_headroom_low(commit.headroom())
+    {
+        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                used_mib = commit.used >> 20,
+                limit_mib = commit.limit >> 20,
+                headroom_mib = commit.headroom() >> 20,
+                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline retention to avoid OOM"
+            );
+        }
+    }
+}
+
+fn drawn_before(key: &str) -> bool {
+    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    DRAWN
+        .get_or_init(|| {
+            refresh_drawn_commit_guard();
+            let drawn = super::created::drawn();
+            tracing::info!(
+                count = drawn.len(),
+                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+            );
+            drawn
+        })
+        .contains(key)
+}
+
+fn keep_drawn_pipeline(key: &str) -> bool {
+    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+}
+
+/// Sets the startup policy before any host pipelines are created.
+pub fn configure_graphics_pipeline_residency(keep: bool) {
+    if KEEP_GRAPHICS_PIPELINES.set(keep).is_ok() {
+        tracing::info!(keep_graphics_pipelines = keep, "pipelines: graphics pipeline residency");
+        if keep {
+            if let Some(commit) = SystemCommit::sample() {
+                commit.report(STARTUP_COMMIT_HEADROOM_BYTES, "startup");
+            } else {
+                tracing::warn!("resident graphics pipelines: could not read Windows system commit");
+            }
+        }
+    }
+}
+
+fn keep_graphics_pipelines() -> bool {
+    KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
+}
+
+struct SystemCommit {
+    used: u64,
+    limit: u64,
+}
+
+impl SystemCommit {
+    fn sample() -> Option<Self> {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+        let mut info = PERFORMANCE_INFORMATION {
+            cb: size,
+            ..Default::default()
+        };
+        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
+        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+            return None;
+        }
+        Some(Self {
+            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
+            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+        })
+    }
+
+    fn headroom(&self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+
+    fn report(&self, threshold: u64, phase: &str) {
+        let used_mib = self.used >> 20;
+        let limit_mib = self.limit >> 20;
+        let headroom_mib = self.headroom() >> 20;
+        if self.headroom() < threshold {
+            tracing::warn!(
+                phase, used_mib, limit_mib, headroom_mib,
+                warning_below_mib = threshold >> 20,
+                "resident graphics pipelines: Windows commit headroom is low. Close other apps, check the Windows page file, or disable pipeline retention and restart."
+            );
+        } else {
+            tracing::info!(phase, used_mib, limit_mib, headroom_mib, "resident graphics pipelines: Windows system commit");
+        }
+    }
+}
+
+/// Graphics pipelines kept for draws, including those retained at warmup, compute
 /// pipelines (all kept), and the graphics pipelines released as soon as
 /// made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
@@ -352,10 +496,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
+        if !p.computes() {
+            // The next start keeps it resident once made ([`drawn_before`]).
+            super::created::note_drawn(&p.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -529,7 +678,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
+    let here = claim(p);
+    if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
@@ -551,6 +701,23 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    if long_in_play(waited, holding_input()) {
+        // Said for the first 16 and then at each power of two: which pipeline
+        // a frame of the world stood for, and whether this thread made it.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth <= 16 || nth.is_power_of_two() {
+            tracing::info!(
+                ms = waited.as_millis() as u64,
+                made_by_this_thread = here,
+                compute = p.computes(),
+                lasting = p.lasting(),
+                shaders = ?p.shaders,
+                nth,
+                "pipeline: a draw or dispatch waited for its pipeline in play"
+            );
+        }
+    }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
@@ -561,6 +728,16 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// A wait for a pipeline long enough to be seen as a hitch.
+const LONG_WAIT: Duration = Duration::from_millis(250);
+
+/// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
+/// once the title has its input (while it is held at its menu every draw
+/// waits for the pipelines being made, and the count across the top says so).
+fn long_in_play(waited: Duration, holding: bool) -> bool {
+    !holding && waited >= LONG_WAIT
 }
 
 /// Ends the episode if no wait is under way and the last ended a second
@@ -1025,8 +1202,27 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let mut last_commit_sample = Instant::now();
+        let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
+            {
+                last_commit_sample = Instant::now();
+                if let Some(commit) = SystemCommit::sample() {
+                    if keep_graphics_pipelines() {
+                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                        if low && !commit_warning_active {
+                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                        }
+                        commit_warning_active = low;
+                    }
+                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                        refresh_drawn_commit_guard();
+                    }
+                }
+            }
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1040,6 +1236,7 @@ fn progress() {
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(
                         made,
+                        resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -1572,6 +1769,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commit_headroom_saturates_at_zero() {
+        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30 };
+        assert_eq!(commit.headroom(), 4 << 30);
+        let over_limit = SystemCommit { used: 65 << 30, ..commit };
+        assert_eq!(over_limit.headroom(), 0);
+    }
+
+    #[test]
+    fn only_disk_warmed_unasked_pipelines_become_eligible_for_recreation() {
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        let quad = Pending::quad_of(&base);
+        for pipeline in [&*base, &quad] {
+            pipeline.queue_state.store(MAKING, Ordering::Relaxed);
+            assert!(!pipeline.release_if_unasked(true));
+            assert!(!pipeline.warmed.load(Ordering::Relaxed));
+            assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), MAKING);
+
+            pipeline.asked.store(0, Ordering::Relaxed);
+            assert!(!pipeline.release_if_unasked(false));
+            assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), MAKING);
+
+            pipeline.asked.store(u64::MAX, Ordering::Relaxed);
+            assert!(pipeline.release_if_unasked(false));
+            assert!(pipeline.warmed.load(Ordering::Relaxed));
+            assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        }
+    }
+
+    #[test]
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("")), None);
@@ -1683,10 +1909,34 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_is_said_only_when_long_and_in_play() {
+        assert!(long_in_play(LONG_WAIT, false));
+        assert!(long_in_play(Duration::from_secs(5), false));
+        assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
+        assert!(!long_in_play(Duration::from_secs(5), true));
+    }
+
+    #[test]
     fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
         assert!(raised_now(true, true));
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+
+    #[test]
+    fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
+        assert!(parse_keep_drawn_pipelines(None));
+        assert!(parse_keep_drawn_pipelines(Some("")));
+        assert!(parse_keep_drawn_pipelines(Some("1")));
+        assert!(parse_keep_drawn_pipelines(Some("on")));
+        assert!(!parse_keep_drawn_pipelines(Some("0")));
+        assert!(!parse_keep_drawn_pipelines(Some("off")));
+        assert!(!parse_keep_drawn_pipelines(Some("FALSE")));
+        assert!(!parse_keep_drawn_pipelines(Some(" no ")));
+
+        assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
+        assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
+        assert!(!drawn_commit_headroom_low(16 << 30));
     }
 }

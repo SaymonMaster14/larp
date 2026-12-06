@@ -60,6 +60,8 @@ struct Block {
     layout: Layout,
     /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
     non_cached: bool,
+    /// Held in the process's working set (`LARP_AUDIO_LOCK`).
+    locked: bool,
 }
 
 struct Heap {
@@ -178,16 +180,20 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
             len_bytes: layout.size(),
         });
     }
+    let locked = lock_audio_pages(ptr, layout.size());
     let apu = {
         let mut heap = heap_write();
         let Some(apu) = heap.take(apu_size, apu_align) else {
             drop(heap);
+            if locked {
+                unlock_audio_pages(ptr, layout.size());
+            }
             // SAFETY: just allocated with `layout`.
             unsafe { std::alloc::dealloc(ptr, layout) };
             return Err(HeapRefusal::NoDeviceRange { size, align });
         };
         heap.blocks
-            .insert(ptr as usize, Block { size, apu, layout, non_cached });
+            .insert(ptr as usize, Block { size, apu, layout, non_cached, locked });
         heap.by_apu.insert(apu, ptr as usize);
         apu
     };
@@ -207,8 +213,121 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
+    if block.locked {
+        unlock_audio_pages(ptr, block.layout.size());
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
+}
+
+/// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
+/// `off` or `false` means off.
+fn env_switch_on(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty()
+                && v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether a `LARP_*` switch, given as the environment would return it, is on.
+#[cfg(test)]
+fn env_switch_on_value(var: Option<&str>) -> bool {
+    match var {
+        Some(v) => {
+            let v = v.trim();
+            !v.is_empty()
+                && v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+        }
+        None => false,
+    }
+}
+
+/// Whether APU heap blocks stay in the process's working set
+/// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
+/// heap; when a long session has paged most of larp's committed memory out,
+/// a burst of new voices (a camera move) waits on those pages and the mixer
+/// misses its deadline, which is heard as crackle. Locking the heap keeps
+/// those pages resident. Off until asked; at most 1 GiB is locked.
+fn audio_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
+}
+
+/// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
+static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const AUDIO_LOCK_CAP: usize = 1 << 30;
+
+/// Holds a newly allocated APU heap block in the working set; false if the
+/// switch is off, the cap is full, or Windows refused.
+fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
+    if !audio_lock() || size == 0 {
+        return false;
+    }
+    let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
+    if held.saturating_add(size) > AUDIO_LOCK_CAP {
+        tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualLock;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+        };
+        // Grow the working-set quota so VirtualLock can keep these pages.
+        let process = unsafe { GetCurrentProcess() };
+        let (mut min, mut max) = (0usize, 0usize);
+        // SAFETY: this process, and two outputs for its working-set quota.
+        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
+        if got {
+            let need = size.saturating_mul(2).max(64 << 20);
+            let min = min.saturating_add(need);
+            let max = max.max(min).saturating_add(need);
+            // SAFETY: this process; the sizes are the current quota plus the block.
+            unsafe { SetProcessWorkingSetSize(process, min, max) };
+        }
+        // SAFETY: a heap block we just allocated, of `size` bytes.
+        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        if ok {
+            AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            if size >= 1 << 20 {
+                tracing::info!(
+                    mb = size >> 20,
+                    "audio heap kept in the working set (LARP_AUDIO_LOCK)"
+                );
+            }
+        } else {
+            tracing::warn!(size, "VirtualLock of an audio heap block was refused");
+        }
+        ok
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ptr;
+        false
+    }
+}
+
+fn unlock_audio_pages(ptr: *mut u8, size: usize) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        // SAFETY: a block `lock_audio_pages` held with VirtualLock.
+        unsafe { VirtualUnlock(ptr.cast(), size) };
+        AUDIO_LOCKED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ptr, size);
+    }
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -256,13 +375,17 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
+fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
     let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
+    heap_range_fits(heap.blocks[&host].size, offset, len)
         // SAFETY: inside a live heap block, which the title and the audio
         // hardware share like on the console.
         .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
@@ -1526,6 +1649,26 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_range_check_rejects_overflow_and_out_of_bounds() {
+        assert!(heap_range_fits(16, 8, 8));
+        assert!(heap_range_fits(16, 16, 0));
+        assert!(!heap_range_fits(16, 8, 9));
+        assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    #[test]
+    fn audio_lock_is_off_until_asked() {
+        assert!(!env_switch_on_value(None));
+        assert!(!env_switch_on_value(Some("")));
+        assert!(!env_switch_on_value(Some("0")));
+        assert!(!env_switch_on_value(Some(" off ")));
+        assert!(!env_switch_on_value(Some("False")));
+        assert!(env_switch_on_value(Some("1")));
+        assert!(env_switch_on_value(Some("on")));
+        assert!(env_switch_on_value(Some("TRUE")));
+    }
 
     #[test]
     fn the_coprocessor_table_has_room_after_its_last_method() {

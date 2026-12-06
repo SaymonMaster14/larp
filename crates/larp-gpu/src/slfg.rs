@@ -27,7 +27,7 @@
 //! back buffers of the swap chain while Streamline owns it.
 //!
 //! How many frames are generated follows the layer's frame generation
-//! setting (its menu: 2x to 4x), within what DLSS-G says this card gives.
+//! setting (its menu: 2x to 6x), within what DLSS-G says this card gives.
 //! Anything missing leaves our plain present as it was, with a warning.
 //!
 //! With MFG Unlocker asked for (`LARP_MFG_UNLOCKER`), `LARP_FG_BACKEND` not
@@ -784,8 +784,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
-        state.most = if code == 0 { s.num_frames_to_generate_max.max(1) } else { 1 };
-        tracing::info!(most = state.most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        crate::mfg::try_unlock_loaded_providers();
+        let native_most = if code == 0 { s.num_frames_to_generate_max.max(1) } else { 1 };
+        let sl_max = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
+        state.most = sl_max;
+        tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     if on == state.on && generated == state.generated {
@@ -881,10 +884,18 @@ pub(crate) fn status() -> Option<String> {
         return Some("Streamline: not in (see the log).".to_owned());
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    Some(match state.as_ref() {
+    let on = state.as_ref().is_some_and(|s| s.on);
+    let mut said = match state.as_ref() {
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
-    })
+    };
+    if on
+        && let Some(note) = crate::mfg::status_note()
+    {
+        said.push(' ');
+        said.push_str(&note);
+    }
+    Some(said)
 }
 
 /// A line for the frame-rate report.

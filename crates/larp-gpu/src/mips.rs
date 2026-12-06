@@ -1342,14 +1342,22 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        // Whole reads already use the full layout. Borrow it instead of
+        // cloning its mip metadata once per array/cube slice.
+        let relocated_layout;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+            (&relocated_layout, 0)
+        };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1688,6 +1696,16 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
+        // free space says (it counts every pool's holes, which a texture of
+        // another size does not fit: #889).
+        if let Some(cap) = kept_cap() {
+            while self.kept_bytes > cap {
+                if self.drop_oldest(frame).is_none() {
+                    break;
+                }
+            }
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = (f.used + f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1716,6 +1734,40 @@ impl Store {
     }
 }
 
+/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
+/// not a number), as much as the card's budget leaves ([`Store::trim`]).
+fn kept_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        if let Some(bytes) = cap {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+        }
+        cap
+    })
+}
+
+fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod kept_cap_tests {
+    use super::parse_kept_cap;
+
+    #[test]
+    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
+        assert_eq!(parse_kept_cap(None), None);
+        assert_eq!(parse_kept_cap(Some("")), None);
+        assert_eq!(parse_kept_cap(Some("lots")), None);
+        assert_eq!(parse_kept_cap(Some("-1")), None);
+        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
+        assert_eq!(parse_kept_cap(Some("0")), Some(0));
+        // Never overflows.
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+}
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {

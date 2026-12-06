@@ -969,6 +969,56 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     old
 }
 
+/// Appends bottom-level entries and their optional holds. The table and offsets have one
+/// item per bottom level; the hold lists and ranges contain only present values.
+fn live_parts<'a, I, B, L, S, R>(
+    items: I,
+    count: usize,
+) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
+where
+    I: IntoIterator<
+        Item = (
+            bool,
+            u64,
+            u64,
+            u32,
+            &'a B,
+            Option<&'a L>,
+            Option<&'a S>,
+            Option<&'a R>,
+        ),
+    >,
+    B: Clone + 'a,
+    L: Clone + 'a,
+    S: Clone + 'a,
+    R: Clone + 'a,
+{
+    let mut table = Vec::with_capacity(count * 2);
+    let mut offsets = Vec::with_capacity(count);
+    let mut buffers = Vec::with_capacity(count);
+    let mut leases = Vec::with_capacity(count);
+    let mut spans = Vec::with_capacity(count);
+    let mut ranges = Vec::with_capacity(count);
+    for (top, address, gpu, offset, buffer, lease, span, range) in items {
+        if top {
+            continue;
+        }
+        table.extend_from_slice(&[address, gpu]);
+        offsets.push(offset);
+        buffers.push(buffer.clone());
+        if let Some(lease) = lease {
+            leases.push(lease.clone());
+        }
+        if let Some(span) = span {
+            spans.push(span.clone());
+        }
+        if let Some(range) = range {
+            ranges.push(range.clone());
+        }
+    }
+    (table, offsets, buffers, leases, spans, ranges)
+}
+
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
 /// card address) in the order of the names (the two equal for a structure the title
 /// allocates; the pass puts a prebuilt one's card address in place of its title address),
@@ -995,8 +1045,7 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    #[allow(clippy::type_complexity)]
-    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
+    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
         let m = map();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1004,27 +1053,36 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        let live = m
+        // Build the persistent arrays directly from the map. The old
+        // intermediate tuple Vec cloned every resource and Arc, then
+        // cloned the Arcs again into the arrays below.
+        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
+        let items = m
             .as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, s)| !s.top)
-                    .map(|(&a, s)| (a, s.gpu, s.resource.clone(), s.range.clone(), s.lease.clone(), s.span.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        (at, live)
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .map(|(&address, s)| {
+                (
+                    s.top,
+                    address,
+                    s.gpu,
+                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
+                    &s.resource,
+                    s.lease.as_ref(),
+                    s.span.as_ref(),
+                    s.range.as_ref(),
+                )
+            });
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
+        (at, table, offsets, buffers, leases, spans, ranges)
     };
     // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
-    let spans = live.iter().filter_map(|e| e.5.clone()).collect();
     let live = Arc::new(Live {
-        table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
-        offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
-        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
+        table,
+        offsets,
+        ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -4962,5 +5020,58 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod live_parts_tests {
+    use super::live_parts;
+
+    #[test]
+    fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
+        let buffers = [1u8, 2, 3, 4];
+        let leases = [10u8];
+        let spans = [20u8];
+        let ranges = [30u8, 40];
+        let items = [
+            (
+                true,
+                0x01,
+                0x101,
+                99,
+                &buffers[0],
+                Some(&leases[0]),
+                Some(&spans[0]),
+                Some(&ranges[0]),
+            ),
+            (false, 0x10, 0x110, 1, &buffers[1], None, None, None),
+            (
+                false,
+                0x20,
+                0x220,
+                2,
+                &buffers[2],
+                Some(&leases[0]),
+                None,
+                Some(&ranges[0]),
+            ),
+            (
+                false,
+                0x30,
+                0x330,
+                3,
+                &buffers[3],
+                None,
+                Some(&spans[0]),
+                Some(&ranges[1]),
+            ),
+        ];
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3);
+        assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
+        assert_eq!(offsets, [1, 2, 3]);
+        assert_eq!(buffers, [2, 3, 4]);
+        assert_eq!(leases, [10]);
+        assert_eq!(spans, [20]);
+        assert_eq!(ranges, [30, 40]);
     }
 }

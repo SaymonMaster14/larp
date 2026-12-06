@@ -247,11 +247,9 @@ fn range_effect(mode: u8, start_pos: f32, end_pos: f32, strength: f32, frequency
     let end = param_to_zone(end_pos).max(start);
     let force = param_to_strength(strength);
     if force == 0 {
-        return if mode == 0x26 {
-            zone_effect(0x26, 0, frequency)
-        } else {
-            effect_off()
-        };
+        // Sending mode 0x26 with all 10 zone bits set and packed force=0 leaves
+        // DualSense R2 latched at resistance level 1 (#875); always release cleanly.
+        return effect_off();
     }
     let mut strengths = [0u8; 10];
     for s in &mut strengths[start..=end] {
@@ -975,12 +973,19 @@ mod host {
         }
     }
 
-    /// Asks every open pad to stop its motors (the game is ending: a pad
-    /// left rumbling would run on until it is switched off). Their readers
+    /// Asks every open pad to stop its motors and release DualSense adaptive
+    /// triggers (the game is ending: a pad left rumbling or with latched trigger
+    /// resistance would stay active until switched off, #875). Their readers
     /// send it with their next report, within a few milliseconds.
     pub(in super::super) fn stop_rumble() -> bool {
+        *super::HOOKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
+        *super::LEVELS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
         let mut pads = lock();
-        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        let any = !pads.is_empty();
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
         }
@@ -1768,7 +1773,8 @@ mod tests {
     #[test]
     fn trigger_modes_map_the_title_effect_types() {
         assert_eq!(effect(3, [0.0, 1.0, 0.5])[0], 0x21); // slope -> 10-zone ramp
-        assert_eq!(effect(4, [0.5, 0.0, 0.0])[0], 0x26); // vibration
+        assert_eq!(effect(4, [0.5, 40.0, 0.5])[0], 0x26); // vibration (non-zero strength)
+        assert_eq!(effect(4, [0.5, 0.0, 0.0])[0], 0x05); // vibration (zero strength -> off, #875)
         assert_eq!(effect(6, [0.2, 0.8, 1.0])[0], 0x25); // weapon
         assert_eq!(effect(7, [0.2, 0.8, 1.0])[0], 0x21);
         assert_eq!(effect(59, [0.0, 0.0, 0.0])[0], 0x05); // zero strength -> off
@@ -1865,6 +1871,20 @@ mod tests {
         }
         eprintln!("sending the fixed trigger effect for 8 seconds");
         std::thread::sleep(Duration::from_secs(8));
+    }
+
+    #[test]
+    fn zero_strength_vibration_range_releases_trigger_off() {
+        // #875: mode 0x26 with strength 0 must emit effect_off (0x05), not an
+        // all-zones-enabled payload with force=0 (which DualSense latches stiff).
+        assert_eq!(range_effect(0x26, 0.0, 1.0, 0.0, 40), effect_off());
+        assert_eq!(range_effect(0x21, 0.0, 1.0, 0.0, 0), effect_off());
+        let active = Triggers {
+            left: [0; 11],
+            right: vibration(0.5),
+        };
+        let released = resolve_trigger_transition(active, Triggers::default());
+        assert_eq!(released.right, effect_off());
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
