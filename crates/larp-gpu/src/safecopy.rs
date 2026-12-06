@@ -271,6 +271,7 @@ pub(crate) fn steps_line(frames: f64) {
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    let _rp = crate::recprof::span(crate::recprof::Op::SafeCopyInPlace);
     #[cfg(target_arch = "x86_64")]
     {
         install();
@@ -320,6 +321,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // SAFETY: `dst` is the caller's mapped writable memory of `len`
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
+            let _rp = crate::recprof::span(crate::recprof::Op::SafeCopyInPlace);
             let done = crate::vmcalls::timed(
                 || unsafe { larp_read_in_place(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,

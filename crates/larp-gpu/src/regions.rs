@@ -891,6 +891,22 @@ pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
         && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
 }
 
+/// Brief reservation descriptor available in release builds (used by `recprof`).
+pub(crate) fn brief(address: usize) -> String {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = regions
+        .iter()
+        .filter(|r| r.base <= address && address - r.base < r.len)
+        .min_by_key(|r| r.len)
+    else {
+        return format!("no-region@{:#x}", address & !0xfffff);
+    };
+    format!(
+        "res:{:#x}+{:#x} k={:#x} f={:#x} p={:#x}",
+        r.base, r.len, r.kind, r.flags, r.protect
+    )
+}
+
 /// The base of the smallest reservation that holds `address`, 0 if none does.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn base_of(address: usize) -> usize {

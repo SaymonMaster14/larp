@@ -2130,6 +2130,7 @@ fn heap_pass(
 ) -> crate::descriptor::host::HeapSpans {
     // Only the recorder that runs the pass is measured.
     let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+    let _rp = crate::recprof::span(crate::recprof::Op::HeapPass);
     let started = std::time::Instant::now();
     // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -3215,6 +3216,7 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        let _rp = crate::recprof::span(crate::recprof::Op::OpSetTargets);
         if crate::host::host().is_none() {
             return;
         }
@@ -3613,6 +3615,7 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        let _rp = crate::recprof::span(crate::recprof::Op::BindInputs);
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -3770,6 +3773,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _rp = crate::recprof::span(crate::recprof::Op::BindTotal);
         // One sample of the switches for the whole bind (the operation's,
         // inside one that sampled them, [`State::mode_pinned`]).
         let mode = if self.mode_pinned { self.mode } else { self.sample_modes() };
@@ -3954,6 +3958,7 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let _rp_ud = crate::recprof::span(crate::recprof::Op::BindUserData);
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
@@ -3990,6 +3995,7 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            let _rp_roots = crate::recprof::span(crate::recprof::Op::BindRoots);
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -4431,6 +4437,7 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let _rp = crate::recprof::span(crate::recprof::Op::BindHeapBuffers);
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[0].0 == id
@@ -4668,6 +4675,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        let _rp = crate::recprof::span(crate::recprof::Op::OpDispatch);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5669,6 +5677,7 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _rp = crate::recprof::span(crate::recprof::Op::BindTableLists);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
@@ -7225,6 +7234,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        let _rp = crate::recprof::span(crate::recprof::Op::OpDraw);
         if self.masked_out() {
             return;
         }
@@ -7521,6 +7531,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        let _rp = crate::recprof::span(crate::recprof::Op::OpDrawIndexed);
         if self.masked_out() {
             return;
         }
@@ -7594,6 +7605,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let _rp = crate::recprof::span(crate::recprof::Op::OpExecIndirect);
         // One sample of the switches for the whole operation, its bind's
         // included ([`State::mode_pinned`]).
         let mode = self.sample_modes();
