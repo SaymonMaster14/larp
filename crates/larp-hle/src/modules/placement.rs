@@ -266,6 +266,14 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    if wanted.count_ones() < 14 {
+        tracing::info!(
+            better = listed(wanted),
+            free = listed(allowed as u64),
+            "thread placement: fewer than 14 better logical CPUs; leaving threads free across all processors"
+        );
+        return None;
+    }
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
