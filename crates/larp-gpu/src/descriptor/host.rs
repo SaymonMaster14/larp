@@ -193,26 +193,109 @@ impl HeapSpansInner {
 
 pub(crate) type HeapSpans = std::sync::Arc<HeapSpansInner>;
 
+#[derive(Default)]
+struct HeapPassState {
+    latest: Option<(u64, HeapSpans)>,
+    in_flight: u32,
+}
+
 /// The heap buffer views pass's completed state for one host heap: the
 /// last frame whose pass ran to the end, with the spans it found; none
 /// until the first pass completes (no reserved frame value). Raised only
 /// under the pass's lock, after the pass's work is done; read under its
 /// own tiny lock (an `Arc` clone), never contended by the pass itself.
+///
+/// With `LARP_OPT_HEAP_PASS_FAST` enabled, recording threads never block on
+/// `heap_pass`: the first recorder for `(heap, frame)` atomically claims
+/// dispatch via [`HeapPass::claim_async`] and hands the pass to the
+/// background worker, while every recorder returns immediately and
+/// `Host::submit` synchronizes via [`HeapPass::wait_done`] before
+/// `ExecuteCommandLists`.
 #[derive(Default)]
-pub(crate) struct HeapPass(Mutex<Option<(u64, HeapSpans)>>);
+pub(crate) struct HeapPass {
+    /// Highest `frame + 1` for which an async pass has been claimed (`0` = none).
+    requested: std::sync::atomic::AtomicU64,
+    /// Highest `frame + 1` published in `state.latest` (`0` = none).
+    done_frame: std::sync::atomic::AtomicU64,
+    state: Mutex<HeapPassState>,
+    ready: std::sync::Condvar,
+}
 
 impl HeapPass {
     /// The spans of a completed pass for `frame` or a later one.
     pub(crate) fn done(&self, frame: u64) -> Option<HeapSpans> {
-        let done = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        done.as_ref().filter(|(at, _)| *at >= frame).map(|(_, spans)| spans.clone())
+        if self.done_frame.load(std::sync::atomic::Ordering::Acquire) <= frame {
+            return None;
+        }
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.latest.as_ref().filter(|(at, _)| *at >= frame).map(|(_, spans)| spans.clone())
     }
 
-    /// The pass for `frame` completed with `spans` (never lowered).
+    /// The pass for `frame` completed synchronously with `spans` (never lowered).
     pub(crate) fn publish(&self, frame: u64, spans: HeapSpans) {
-        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if done.as_ref().is_none_or(|(at, _)| *at < frame) {
-            *done = Some((frame, spans));
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.latest.as_ref().is_none_or(|(at, _)| *at < frame) {
+            g.latest = Some((frame, spans));
+            self.done_frame
+                .fetch_max(frame.saturating_add(1), std::sync::atomic::Ordering::Release);
+            self.ready.notify_all();
+        }
+    }
+
+    /// Atomically elects exactly one caller per `(heap, frame)` to enqueue a
+    /// background `heap_pass`. Every other caller sees `requested > frame` in
+    /// one relaxed/acquire atomic load without locking.
+    pub(crate) fn claim_async(&self, frame: u64) -> bool {
+        let want = frame.saturating_add(1);
+        if self.requested.load(std::sync::atomic::Ordering::Acquire) >= want {
+            return false;
+        }
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.latest.as_ref().is_some_and(|(at, _)| *at >= frame) {
+            return false;
+        }
+        if self.requested.load(std::sync::atomic::Ordering::Relaxed) >= want {
+            return false;
+        }
+        g.in_flight += 1;
+        self.requested.store(want, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// Completes a claimed async `heap_pass`, publishing `spans` (if any) and
+    /// waking all threads waiting in [`HeapPass::wait_done`].
+    pub(crate) fn finish_async(&self, frame: u64, spans: Option<HeapSpans>) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(spans) = spans
+            && g.latest.as_ref().is_none_or(|(at, _)| *at < frame)
+        {
+            g.latest = Some((frame, spans));
+            self.done_frame
+                .fetch_max(frame.saturating_add(1), std::sync::atomic::Ordering::Release);
+        }
+        g.in_flight = g.in_flight.saturating_sub(1);
+        self.ready.notify_all();
+    }
+
+    /// Waits (with zero caller locks held) until the pass for `frame` or a
+    /// later frame has completed, or returns the latest available snapshot if
+    /// no async pass remains in flight.
+    pub(crate) fn wait_done(&self, frame: u64) -> Option<HeapSpans> {
+        if let Some(spans) = self.done(frame) {
+            return Some(spans);
+        }
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some((at, spans)) = &g.latest
+                && *at >= frame
+            {
+                return Some(spans.clone());
+            }
+            if g.in_flight == 0 {
+                return g.latest.as_ref().map(|(_, s)| s.clone());
+            }
+            let _rp = crate::recprof::span(crate::recprof::Op::HeapPassWait);
+            g = self.ready.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -221,7 +304,15 @@ impl HeapPass {
     /// Clears the published pass (when live-toggled off).
     #[allow(dead_code)]
     pub(crate) fn clear(&self) {
-        let gone = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let gone = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.done_frame.store(0, std::sync::atomic::Ordering::Release);
+            if g.in_flight == 0 {
+                self.requested.store(0, std::sync::atomic::Ordering::Release);
+            }
+            self.ready.notify_all();
+            g.latest.take()
+        };
         drop(gone);
     }
 }
@@ -4210,5 +4301,55 @@ mod tests {
         let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
         assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
         assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
+    }
+
+    #[test]
+    fn heap_pass_claim_async_elects_single_winner_and_wakes_waiters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let pass = Arc::new(HeapPass::default());
+        for frame in 1u64..=20 {
+            let n = 8;
+            let bar = Arc::new(Barrier::new(n));
+            let winners = Arc::new(AtomicUsize::new(0));
+            let handles: Vec<_> = (0..n)
+                .map(|_| {
+                    let pass = pass.clone();
+                    let bar = bar.clone();
+                    let winners = winners.clone();
+                    std::thread::spawn(move || {
+                        bar.wait();
+                        if pass.claim_async(frame) {
+                            winners.fetch_add(1, Ordering::Relaxed);
+                            let spans = HeapSpansInner::from_vec(Vec::new());
+                            std::thread::yield_now();
+                            pass.finish_async(frame, Some(spans));
+                        }
+                        let got = pass.wait_done(frame);
+                        assert!(got.is_some(), "frame {frame} waiter received None");
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(winners.load(Ordering::Relaxed), 1, "frame {frame} must elect exactly 1 winner");
+            assert!(pass.done(frame).is_some(), "frame {frame} must be published");
+        }
+    }
+
+    #[test]
+    fn heap_pass_wait_done_never_deadlocks_on_abort() {
+        use std::sync::Arc;
+        let pass = Arc::new(HeapPass::default());
+        assert!(pass.claim_async(1));
+        let p2 = pass.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::yield_now();
+            p2.finish_async(1, None);
+        });
+        assert!(pass.wait_done(1).is_none());
+        t.join().unwrap();
     }
 }

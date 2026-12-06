@@ -2119,6 +2119,116 @@ impl Picks {
     }
 }
 
+struct HeapPassJob {
+    heap: usize,
+    host_id: u64,
+    frame: u64,
+    published: std::sync::Arc<crate::descriptor::host::HeapPass>,
+    fast_bind: bool,
+}
+
+struct HeapPassWorker {
+    queue: std::sync::Mutex<std::collections::VecDeque<HeapPassJob>>,
+    wake: std::sync::Condvar,
+}
+
+struct HeapRefGuard(This);
+impl Drop for HeapRefGuard {
+    fn drop(&mut self) {
+        crate::object::release_boxed::<crate::descriptor::Heap>(self.0);
+    }
+}
+
+struct AsyncFinishGuard {
+    published: std::sync::Arc<crate::descriptor::host::HeapPass>,
+    frame: u64,
+    armed: bool,
+}
+impl AsyncFinishGuard {
+    fn finish(mut self, spans: Option<crate::descriptor::host::HeapSpans>) {
+        self.armed = false;
+        self.published.finish_async(self.frame, spans);
+    }
+}
+impl Drop for AsyncFinishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.published.finish_async(self.frame, None);
+        }
+    }
+}
+
+fn heap_pass_worker() -> &'static std::sync::Arc<HeapPassWorker> {
+    static WORKER: std::sync::OnceLock<std::sync::Arc<HeapPassWorker>> = std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let w = std::sync::Arc::new(HeapPassWorker {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+        });
+        let w2 = w.clone();
+        let _ = std::thread::Builder::new()
+            .name("larp-heap-pass".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut q = w2.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = w2.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    q.pop_front().unwrap()
+                };
+                let _heap_ref = HeapRefGuard(job.heap as This);
+                let finish = AsyncFinishGuard {
+                    published: job.published.clone(),
+                    frame: job.frame,
+                    armed: true,
+                };
+                let heap = crate::descriptor::heap(job.heap as This);
+                let Some(host) = heap.host() else {
+                    finish.finish(None);
+                    continue;
+                };
+                let spans = {
+                    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+                    match job.published.done(job.frame) {
+                        Some(spans) => spans,
+                        None => {
+                            let picks = kept
+                                .get_or_insert_with(Default::default)
+                                .entry(job.host_id)
+                                .or_default();
+                            if picks.published.is_none() {
+                                picks.published = Some(job.published.clone());
+                            }
+                            heap_pass(heap, host, picks, job.fast_bind)
+                        }
+                    }
+                };
+                finish.finish(Some(spans));
+            });
+        w
+    })
+}
+
+fn enqueue_heap_pass(
+    heap_this: This,
+    host_id: u64,
+    frame: u64,
+    published: std::sync::Arc<crate::descriptor::host::HeapPass>,
+    fast_bind: bool,
+) {
+    crate::object::add_ref(heap_this);
+    let w = heap_pass_worker();
+    let mut q = w.queue.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back(HeapPassJob {
+        heap: heap_this as usize,
+        host_id,
+        frame,
+        published,
+        fast_bind,
+    });
+    w.wake.notify_one();
+}
+
 /// One heap buffer views pass over host heap `host` (of title heap
 /// `heap`) with its kept picks `picks`, under the picks' lock: brings the
 /// picks up to date and returns the spans the heap's views read.
@@ -2214,7 +2324,8 @@ fn heap_pass(
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+    let async_pass = crate::perf_flags::opt_heap_pass_fast();
+    let mut alive = !GONE.load(Ordering::Relaxed) && (async_pass || crate::descriptor::host::device_removed().is_none());
     for (n, &index) in slots.iter().enumerate() {
         // With the switch on, what was kept of the slot stays in place
         // until the look shows it changed (most named slots have not).
@@ -2229,8 +2340,10 @@ fn heap_pass(
         let view = handle.and_then(|handle| host.mirror(index, handle, true));
         let now = match (&view, handle) {
             (Some(view), Some(handle)) => {
-                // Every 64 views while the device lives (a cheap query).
-                if alive
+                // Every 64 views while the device lives (a cheap query); with
+                // `LARP_OPT_HEAP_PASS_FAST` checked once after the loop.
+                if !async_pass
+                    && alive
                     && n % 64 == 63
                     && let Some(why) = crate::descriptor::host::device_removed()
                 {
@@ -2312,6 +2425,17 @@ fn heap_pass(
         } else if let Some(now) = now {
             picks.put(index, now);
         }
+    }
+    if async_pass && alive && !slots.is_empty() && let Some(why) = crate::descriptor::host::device_removed() {
+        GONE.store(true, Ordering::Relaxed);
+        let tail = slots.len().saturating_sub(64);
+        let last: Vec<String> = slots[tail..]
+            .iter()
+            .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
+            .map(|s| s.chars().take(200).collect())
+            .collect();
+        tracing::error!(why, "host device: removed while buffer views of the heap were made; tail: {last:#?}");
+        crate::host::log_removal_context();
     }
 // Per host copy, the span its picked views cover ([`Picks`]' own).
     let views = picks.views;
@@ -4446,12 +4570,12 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
+        let (heap_this, heap) = self
             .heaps
             .iter()
             .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+            .map(|&h| (h as This, crate::descriptor::heap(h as This)))
+            .find(|(_, h)| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -4486,6 +4610,17 @@ impl State {
         let frame = crate::frame::current();
         let fast_bind = self.mode.fast_bind;
         let published = host.heap_pass();
+        if fast_bind && crate::perf_flags::opt_heap_pass_fast() {
+            if let Some(spans) = published.done(frame) {
+                list.keep_heap_spans(host.id(), frame, spans);
+            } else {
+                if published.claim_async(frame) {
+                    enqueue_heap_pass(heap_this, host.id(), frame, published.clone(), fast_bind);
+                }
+                list.keep_pending_heap_pass(host.id(), frame, published.clone());
+            }
+            return Some(gpu);
+        }
         // Without the picks' lock when this frame's pass (or a later one)
         // for the heap has completed.
         let spans = match published.done(frame) {

@@ -3624,6 +3624,10 @@ struct Deferred {
     /// `Host::submit` materializes refreshes and open-object uses once per
     /// unique `(heap_id, frame, snapshot)` across submissions.
     heap_spans: Vec<(u64, u64, crate::descriptor::host::HeapSpans)>,
+    /// Async background `heap_pass` handles recorded without blocking
+    /// (`LARP_OPT_HEAP_PASS_FAST`); resolved into `heap_spans` before
+    /// `Host::submit` acquires `self.submitted` or runs `materialize_heap_spans`.
+    pending_heap_passes: Vec<(u64, u64, std::sync::Arc<crate::descriptor::host::HeapPass>)>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -3703,6 +3707,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             heap_spans,
+            pending_heap_passes,
             held,
             refreshed,
             textures,
@@ -3768,6 +3773,7 @@ impl Deferred {
         kept_ids.reuse();
         copies_held.reuse();
         heap_spans.reuse();
+        pending_heap_passes.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5010,6 +5016,42 @@ static HEAP_SUBMITTED: std::sync::Mutex<Option<FastMap<u64, HeapSubmittedState>>
 pub(crate) fn forget_heap_spans(id: u64) {
     if let Some(map) = HEAP_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&id);
+    }
+}
+
+/// Waits (with zero `Host::submitted` or `Deferred` locks held) for any async
+/// `heap_pass` kicked off during recording of `runs`, then attaches the
+/// published `HeapSpans` snapshot to each list's `heap_spans` so
+/// `materialize_heap_spans` and lifetime retention work identically to the
+/// synchronous path.
+fn resolve_pending_heap_passes(runs: &[&HostList]) {
+    let mut pending: Vec<(usize, u64, u64, std::sync::Arc<crate::descriptor::host::HeapPass>)> = Vec::new();
+    for (idx, list) in runs.iter().enumerate() {
+        let mut d = list.deferred();
+        if !d.pending_heap_passes.is_empty() {
+            for (heap_id, frame, pass) in d.pending_heap_passes.drain(..) {
+                pending.push((idx, heap_id, frame, pass));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let mut resolved: Vec<((usize, u64), crate::descriptor::host::HeapSpans)> = Vec::new();
+    for (idx, heap_id, frame, pass) in pending {
+        let key = (std::sync::Arc::as_ptr(&pass) as usize, frame);
+        let spans = if let Some((_, cached)) = resolved.iter().find(|(k, _)| *k == key) {
+            Some(cached.clone())
+        } else {
+            let s = pass.wait_done(frame);
+            if let Some(ref snaps) = s {
+                resolved.push((key, snaps.clone()));
+            }
+            s
+        };
+        if let Some(spans) = spans {
+            runs[idx].keep_heap_spans(heap_id, frame, spans);
+        }
     }
 }
 
@@ -9679,6 +9721,10 @@ impl Host {
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
+        // Wait for any async background `heap_pass` kicked off while recording
+        // `runs` BEFORE acquiring `self.submitted`, so zero locks are held if
+        // an early mid-frame submission catches up to the worker.
+        resolve_pending_heap_passes(runs);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -11465,6 +11511,17 @@ impl HostList {
         spans: crate::descriptor::host::HeapSpans,
     ) {
         self.deferred().heap_spans.push((heap_id, frame, spans));
+    }
+
+    /// Attaches an in-flight async `heap_pass` handle to this list so
+    /// `Host::submit` resolves and synchronizes it before `ExecuteCommandLists`.
+    pub(crate) fn keep_pending_heap_pass(
+        &self,
+        heap_id: u64,
+        frame: u64,
+        pass: std::sync::Arc<crate::descriptor::host::HeapPass>,
+    ) {
+        self.deferred().pending_heap_passes.push((heap_id, frame, pass));
     }
 
     /// Materializes non-`only_held` refreshes and/or newly-open uploaded-object

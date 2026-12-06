@@ -152,3 +152,13 @@ pub(crate) fn opt_heapfeed_fast() -> bool {
         "16-shard striped heapfeed arenas + zero-alloc outside + per-shard coalescing",
     )
 }
+
+#[inline]
+pub(crate) fn opt_heap_pass_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_HEAP_PASS_FAST",
+        "async background heap_pass worker + zero-wait recording + submit barrier",
+    )
+}
