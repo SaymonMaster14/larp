@@ -79,7 +79,7 @@
     "look.start.fixed_by": "Ustawione przez {0}: wybór z menu nie jest używany.",
     "look.start.invert_y.about": "Ruch myszy do przodu patrzy w dół.",
     "look.start.invert_y.label": "Odwróć oś Y myszy",
-    "look.start.mfg_unlocker.about": "Wczytuje odblokowanie generowania wielu klatek z folderu mods, dla kart bez DLSS MFG.",
+    "look.start.mfg_unlocker.about": "Wczytuje odblokowanie generowania wielu klatek (winmm.dll w folderze mfg), dla kart bez DLSS MFG. Wymaga plików NVIDIA Streamline (sl.interposer.dll i jego wtyczek) w folderze streamline.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.perf_overlay.about": "Pokazuje panel wydajności od startu; F9 nadal go pokazuje lub ukrywa.",
     "look.start.perf_overlay.label": "Panel wydajności przy starcie (F9)",

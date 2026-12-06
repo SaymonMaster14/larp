@@ -26,13 +26,14 @@ Larp\
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created by configure.cmd)
 ├── mods\                 (optional — drop .dll / .asi trainers here)
-├── mfg\                  (optional — drop MFGUnlocker winmm.dll here)
+├── mfg\                  (optional — drop MFGUnlocker winmm.dll here; it also needs bin\streamline\)
 └── bin\
     ├── larp.exe          <-- replace this with the Enhanced release binary
     ├── launch.ps1
     ├── SDL3.dll
     ├── dlss\
     ├── fsr\
+    ├── streamline\       (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFGUnlocker)
     └── shader-replace\
 ```
 

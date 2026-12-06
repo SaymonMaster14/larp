@@ -79,7 +79,7 @@
     "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
     "look.start.invert_y.about": "Moving the mouse forward looks down.",
     "look.start.invert_y.label": "Invert mouse Y axis",
-    "look.start.mfg_unlocker.about": "Loads the multi-frame generation unlocker from the mods folder, for cards without DLSS multi-frame generation.",
+    "look.start.mfg_unlocker.about": "Loads the multi-frame generation unlocker (winmm.dll in the mfg folder), for cards without DLSS multi-frame generation. Needs NVIDIA Streamline's files (sl.interposer.dll and its plugins) in the streamline folder.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.perf_overlay.about": "Shows the performance panel from the start; F9 still shows or hides it.",
     "look.start.perf_overlay.label": "Performance panel at start (F9)",

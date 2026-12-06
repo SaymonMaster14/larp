@@ -79,7 +79,7 @@
     "look.start.fixed_by": "Fijado por {0}: no se usa la elección del menú.",
     "look.start.invert_y.about": "Mover el ratón hacia delante mira hacia abajo.",
     "look.start.invert_y.label": "Invertir el eje Y del ratón",
-    "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma de la carpeta mods, para tarjetas sin generación multifotograma de DLSS.",
+    "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma (winmm.dll en la carpeta mfg), para tarjetas sin generación multifotograma de DLSS. Necesita los archivos de NVIDIA Streamline (sl.interposer.dll y sus plugins) en la carpeta streamline.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.perf_overlay.about": "Muestra el panel de rendimiento desde el inicio; F9 sigue mostrándolo u ocultándolo.",
     "look.start.perf_overlay.label": "Panel de rendimiento al iniciar (F9)",

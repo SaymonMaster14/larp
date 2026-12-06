@@ -29,7 +29,14 @@
 //! How many frames are generated follows the layer's frame generation
 //! setting (its menu: 2x to 4x), within what DLSS-G says this card gives.
 //! Anything missing leaves our plain present as it was, with a warning.
-//! Without `LARP_FG_BACKEND=streamline` nothing of this module runs:
+//!
+//! With MFG Unlocker asked for (`LARP_MFG_UNLOCKER`), `LARP_FG_BACKEND` not
+//! set and Streamline's files found ([`find_runtime`]), `larp run` picks
+//! this backend itself ([`prefer`]): the unlocker lets DLSS frame generation
+//! through only once Streamline has started (`slInit`, `slSetD3DDevice`),
+//! and refuses every creation on the `ngx` path (`0xBAD00001`).
+//!
+//! Without `LARP_FG_BACKEND=streamline` (or that pick) nothing of this module runs:
 //! [`init`] is not called, nothing is loaded, and every hook in
 //! `crate::host`, `crate::dlssfg` and `crate::reflex` sees it as off.
 
@@ -64,8 +71,9 @@ macro_rules! once {
 }
 
 /// Whether DLSS frame generation goes through Streamline: only with
-/// `LARP_FG_BACKEND=streamline` (or `sl`). Unset or anything else: larp's
-/// own NGX path, on Windows and under Wine alike.
+/// `LARP_FG_BACKEND=streamline` (or `sl`), or when `larp run` picked it for
+/// MFG Unlocker ([`prefer`]). Else larp's own NGX path, on Windows and
+/// under Wine alike.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -76,8 +84,20 @@ pub fn backend_streamline() -> bool {
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
-        on
+        on || PREFERRED.load(Acquire)
     })
+}
+
+/// [`prefer`] was called.
+static PREFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Picks the Streamline backend without `LARP_FG_BACKEND`: `larp run` does
+/// when MFG Unlocker is asked for, the variable is not set and
+/// [`find_runtime`] found Streamline (the unlocker lets DLSS frame
+/// generation through only after Streamline's start). Call before the host
+/// device is made; later it changes nothing.
+pub fn prefer() {
+    PREFERRED.store(true, Release);
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -174,6 +194,11 @@ pub fn dir() -> Option<PathBuf> {
     if let Some(v) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(v));
     }
+    usual_dirs().into_iter().find(|d| d.join(INTERPOSER).is_file())
+}
+
+/// The usual places of Streamline's folder, in the order they are tried.
+fn usual_dirs() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
         candidates.push(exe_dir.join("streamline"));
@@ -182,7 +207,36 @@ pub fn dir() -> Option<PathBuf> {
     if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(dlss));
     }
-    candidates.into_iter().find(|d| d.join(INTERPOSER).is_file())
+    candidates
+}
+
+/// What Streamline loads from its folder for frame generation, besides the
+/// interposer: the plugins of the features [`init`] asks for.
+const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
+
+/// A file of Streamline's that is not there, and the folders it was looked
+/// for in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingFile {
+    pub file: &'static str,
+    pub searched: Vec<PathBuf>,
+}
+
+/// The folder [`dir`] gives if the interposer and every plugin of frame
+/// generation are in it, else the first file missing. Nothing is loaded or
+/// verified here: [`init`] does both.
+pub fn find_runtime() -> Result<PathBuf, MissingFile> {
+    let Some(dir) = dir().filter(|d| d.join(INTERPOSER).is_file()) else {
+        let searched = match std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
+            Some(v) => vec![PathBuf::from(v)],
+            None => usual_dirs(),
+        };
+        return Err(MissingFile { file: INTERPOSER, searched });
+    };
+    match PLUGINS.iter().find(|file| !dir.join(file).is_file()) {
+        Some(&file) => Err(MissingFile { file, searched: vec![dir] }),
+        None => Ok(dir),
+    }
 }
 
 /// Loads Streamline and asks for DLSS-G, Reflex and PCL; call once, before

@@ -2,7 +2,8 @@
 //!
 //! - `LARP_MFG_UNLOCKER=1` or `LARP_MFG_UNLOCKER_DLL=<path>`: loads MFG Unlocker (`winmm.dll`)
 //!   before the D3D12 device or Streamline initializes, unlocking DLSS Frame Generation / MFG
-//!   on RTX 30-series GPUs.
+//!   on RTX 30-series GPUs. The unlocker works only through Streamline, so without
+//!   `LARP_FG_BACKEND` the Streamline backend is picked when its files are there (`fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -42,16 +43,22 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
-fn find_mfg_dll() -> Option<PathBuf> {
+/// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1` (the
+/// environment's, or the settings menu's start option) or
+/// `LARP_MFG_UNLOCKER_DLL`.
+fn mfg_asked() -> bool {
+    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty())
+        || std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Where MFG Unlocker's `winmm.dll` is looked for, in order:
+/// `LARP_MFG_UNLOCKER_DLL` alone when set, else the `mfg` folders.
+fn mfg_candidates() -> Vec<PathBuf> {
     if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     {
-        return Some(explicit);
-    }
-    let enabled = std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1");
-    if !enabled {
-        return None;
+        return vec![explicit];
     }
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -66,19 +73,114 @@ fn find_mfg_dll() -> Option<PathBuf> {
         candidates.push(local.join("larp").join("mfg").join("winmm.dll"));
         candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
     }
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
 }
 
-/// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.
+/// What MFG Unlocker needs that is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// Streamline's files (`larp_hle::slfg::find_runtime`).
+    Streamline,
+    /// The unlocker's own `winmm.dll`.
+    Proxy,
+    Both,
+}
+
+/// What is done about the frame generation backend at the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FgChoice {
+    /// The Streamline backend is picked for the unlocker
+    /// (`larp_hle::slfg::prefer`); else the backend is as without it.
+    streamline: bool,
+    /// What the one warning is of, if there is one.
+    warn: Option<Missing>,
+}
+
+/// The frame generation backend with MFG Unlocker. The unlocker lets DLSS
+/// frame generation through only once Streamline has started; on larp's own
+/// NGX path it refuses every creation (`0xBAD00001`). So with the unlocker
+/// asked for (`unlocker`), no backend named by the user (`backend_named`:
+/// `LARP_FG_BACKEND` is set), Streamline's files found (`streamline`) and
+/// the unlocker's `winmm.dll` found (`proxy`), Streamline is picked. A
+/// backend the user named stands; without the unlocker nothing is done.
+/// Whatever is missing is warned of once and the backend left as it was.
+fn fg_choice(unlocker: bool, backend_named: bool, streamline: bool, proxy: bool) -> FgChoice {
+    let leave = |warn| FgChoice { streamline: false, warn };
+    if !unlocker {
+        return leave(None);
+    }
+    if backend_named {
+        // Streamline's own start says what it misses.
+        return leave((!proxy).then_some(Missing::Proxy));
+    }
+    match (streamline, proxy) {
+        (true, true) => FgChoice { streamline: true, warn: None },
+        (false, true) => leave(Some(Missing::Streamline)),
+        (true, false) => leave(Some(Missing::Proxy)),
+        (false, false) => leave(Some(Missing::Both)),
+    }
+}
+
+fn folders(paths: &[PathBuf]) -> String {
+    let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    if shown.is_empty() { "no folder".to_owned() } else { shown.join(", ") }
+}
+
+/// The one warning of [`fg_choice`]: each file missing, where it was looked
+/// for and what follows, then what to do on a line of its own. `streamline` is what
+/// `larp_hle::slfg::find_runtime` missed, `proxy` every path tried for the
+/// unlocker's `winmm.dll`.
+fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>, proxy: &[PathBuf]) -> String {
+    let mut lines = Vec::new();
+    if matches!(missing, Missing::Proxy | Missing::Both) {
+        lines.push(format!(
+            "MFG Unlocker: its winmm.dll was not found (looked for: {}), so it is not loaded",
+            folders(proxy)
+        ));
+        lines.push("put it in the mfg folder beside larp.exe, or set LARP_MFG_UNLOCKER_DLL to the file".to_owned());
+    }
+    if matches!(missing, Missing::Streamline | Missing::Both) {
+        let nowhere: &[PathBuf] = &[];
+        let (file, searched) = streamline.map_or(("sl.interposer.dll", nowhere), |m| (m.file, m.searched.as_slice()));
+        lines.push(format!(
+            "MFG Unlocker: Streamline's {file} was not found (looked in: {}), so frame generation stays on the ngx \
+             backend, where the unlocker refuses DLSS frame generation",
+            folders(searched)
+        ));
+        lines.push(
+            "put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline \
+             folder beside larp.exe, or set LARP_STREAMLINE_DIR to their folder"
+                .to_owned(),
+        );
+    }
+    lines.join("\n  ")
+}
+
+/// Loads MFG Unlocker before D3D12 / Streamline initialization when
+/// requested, and picks the frame generation backend it works with
+/// ([`fg_choice`]).
 pub fn load_mfg() {
-    let Some(dll) = find_mfg_dll() else {
-        if std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1") {
-            tracing::warn!(
-                "LARP_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\larp\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
-            );
-        }
+    if !mfg_asked() {
         return;
-    };
+    }
+    let searched = mfg_candidates();
+    let dll = searched.iter().find(|p| p.is_file()).cloned();
+    let backend_named = std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let streamline = larp_hle::slfg::find_runtime();
+    let choice = fg_choice(true, backend_named, streamline.is_ok(), dll.is_some());
+    if choice.streamline
+        && let Ok(dir) = &streamline
+    {
+        larp_hle::slfg::prefer();
+        tracing::info!(
+            streamline = %dir.display(),
+            "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
+        );
+    }
+    if let Some(missing) = choice.warn {
+        tracing::warn!("{}", fg_warning(missing, streamline.as_ref().err(), &searched));
+    }
+    let Some(dll) = dll else { return };
     match load_library(&dll) {
         Ok(()) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
@@ -218,3 +320,105 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+#[cfg(test)]
+mod fg_choice_tests {
+    use super::*;
+
+    const LEFT: FgChoice = FgChoice { streamline: false, warn: None };
+
+    #[test]
+    fn without_the_unlocker_nothing_is_picked_or_warned_of() {
+        for backend_named in [false, true] {
+            for streamline in [false, true] {
+                for proxy in [false, true] {
+                    assert_eq!(
+                        fg_choice(false, backend_named, streamline, proxy),
+                        LEFT,
+                        "backend named {backend_named}, Streamline {streamline}, proxy {proxy}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_backend_the_user_named_is_never_replaced() {
+        for streamline in [false, true] {
+            assert_eq!(fg_choice(true, true, streamline, true), LEFT, "Streamline {streamline}");
+            assert_eq!(
+                fg_choice(true, true, streamline, false),
+                FgChoice { streamline: false, warn: Some(Missing::Proxy) },
+                "Streamline {streamline}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamline_is_picked_with_the_unlocker_when_both_are_found() {
+        assert_eq!(fg_choice(true, false, true, true), FgChoice { streamline: true, warn: None });
+    }
+
+    #[test]
+    fn what_is_missing_is_warned_of_and_the_backend_left() {
+        assert_eq!(fg_choice(true, false, false, true), FgChoice { streamline: false, warn: Some(Missing::Streamline) });
+        assert_eq!(fg_choice(true, false, true, false), FgChoice { streamline: false, warn: Some(Missing::Proxy) });
+        assert_eq!(fg_choice(true, false, false, false), FgChoice { streamline: false, warn: Some(Missing::Both) });
+    }
+
+    #[test]
+    fn streamline_is_picked_in_one_combination_of_sixteen() {
+        let mut picked = 0;
+        for bits in 0..16u32 {
+            let on = |bit: u32| bits & (1 << bit) != 0;
+            let choice = fg_choice(on(0), on(1), on(2), on(3));
+            // Never both a pick and a warning.
+            assert!(!(choice.streamline && choice.warn.is_some()), "{bits:04b}");
+            picked += u32::from(choice.streamline);
+        }
+        assert_eq!(picked, 1);
+    }
+
+    fn missed(file: &'static str, searched: &[&str]) -> larp_hle::slfg::MissingFile {
+        larp_hle::slfg::MissingFile { file, searched: searched.iter().map(PathBuf::from).collect() }
+    }
+
+    #[test]
+    fn the_warning_names_the_missing_streamline_file_and_its_folders() {
+        let streamline = missed("sl.interposer.dll", &[r"C:\larp\bin\streamline", r"C:\larp\bin\dlss"]);
+        let text = fg_warning(Missing::Streamline, Some(&streamline), &[]);
+        assert!(text.contains("Streamline's sl.interposer.dll was not found"), "{text}");
+        assert!(text.contains(r"C:\larp\bin\streamline, C:\larp\bin\dlss"), "{text}");
+        assert!(text.contains("LARP_STREAMLINE_DIR"), "{text}");
+        assert!(!text.contains("winmm.dll"), "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    #[test]
+    fn the_warning_names_a_missing_plugin_in_the_folder_found() {
+        let streamline = missed("sl.dlss_g.dll", &[r"D:\sl"]);
+        let text = fg_warning(Missing::Streamline, Some(&streamline), &[]);
+        assert!(text.contains(r"Streamline's sl.dlss_g.dll was not found (looked in: D:\sl)"), "{text}");
+    }
+
+    #[test]
+    fn the_warning_names_the_missing_proxy_and_where_it_was_looked_for() {
+        let proxy = [PathBuf::from(r"C:\larp\bin\mfg\winmm.dll"), PathBuf::from(r"C:\larp\mfg\winmm.dll")];
+        let text = fg_warning(Missing::Proxy, None, &proxy);
+        assert!(text.contains(r"looked for: C:\larp\bin\mfg\winmm.dll, C:\larp\mfg\winmm.dll"), "{text}");
+        assert!(text.contains("LARP_MFG_UNLOCKER_DLL"), "{text}");
+        assert!(!text.contains("Streamline"), "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    #[test]
+    fn the_warning_of_both_says_each_and_what_to_do_on_indented_lines() {
+        let streamline = missed("sl.interposer.dll", &[r"C:\larp\bin\streamline"]);
+        let proxy = [PathBuf::from(r"C:\larp\bin\mfg\winmm.dll")];
+        let text = fg_warning(Missing::Both, Some(&streamline), &proxy);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(lines[0].contains("winmm.dll") && lines[2].contains("Streamline's sl.interposer.dll"), "{text}");
+        assert!(!lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")), "{text}");
+    }
+}

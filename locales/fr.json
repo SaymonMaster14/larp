@@ -79,7 +79,7 @@
     "look.start.fixed_by": "Fixé par {0} : le choix du menu n’est pas utilisé.",
     "look.start.invert_y.about": "Pousser la souris vers l’avant regarde vers le bas.",
     "look.start.invert_y.label": "Inverser l’axe Y de la souris",
-    "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images depuis le dossier mods, pour les cartes sans génération multi-images DLSS.",
+    "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images (winmm.dll dans le dossier mfg), pour les cartes sans génération multi-images DLSS. Nécessite les fichiers NVIDIA Streamline (sl.interposer.dll et ses plugins) dans le dossier streamline.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.perf_overlay.about": "Affiche le panneau de performances dès le démarrage ; F9 l’affiche ou le masque toujours.",
     "look.start.perf_overlay.label": "Panneau de performances au démarrage (F9)",

@@ -195,5 +195,16 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
+    // The layer's own keys (`super::LAYER_KEYS`), not in the menu.
+    out.push_str(
+        "\n; The layer's own folders, read at the start. Not in the menu.\n\
+         [layer]\n\
+         \n\
+         ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
+         ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
+         ; cannot be written here (the variable takes any).\n\
+         ; Values: default, a folder's path. Takes effect at the next start. LARP_PIPELINE_CACHE_DIR wins over it.\n\
+         pipeline_cache_dir = default\n",
+    );
     out
 }

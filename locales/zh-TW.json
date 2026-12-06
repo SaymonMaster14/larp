@@ -79,7 +79,7 @@
     "look.start.fixed_by": "已由 {0} 固定：不使用選單中的選擇。",
     "look.start.invert_y.about": "向前移動滑鼠會向下看。",
     "look.start.invert_y.label": "反轉滑鼠 Y 軸",
-    "look.start.mfg_unlocker.about": "從 mods 資料夾載入多影格生成解鎖器，用於不支援 DLSS 多影格生成的顯示卡。",
+    "look.start.mfg_unlocker.about": "載入多影格生成解鎖器（mfg 資料夾中的 winmm.dll），用於不支援 DLSS 多影格生成的顯示卡。需要在 streamline 資料夾中放入 NVIDIA Streamline 的檔案（sl.interposer.dll 及其外掛）。",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.perf_overlay.about": "從啟動起顯示效能面板；仍可用 F9 顯示或隱藏。",
     "look.start.perf_overlay.label": "啟動時顯示效能面板 (F9)",

@@ -79,7 +79,7 @@
     "look.start.fixed_by": "Durch {0} festgelegt: die Wahl im Menü wird nicht verwendet.",
     "look.start.invert_y.about": "Maus nach vorn bewegen blickt nach unten.",
     "look.start.invert_y.label": "Maus-Y-Achse umkehren",
-    "look.start.mfg_unlocker.about": "Lädt den Multi-Frame-Generation-Unlocker aus dem Mods-Ordner, für Karten ohne DLSS-Multi-Frame-Generierung.",
+    "look.start.mfg_unlocker.about": "Lädt den Multi-Frame-Generation-Unlocker (winmm.dll im Ordner mfg), für Karten ohne DLSS-Multi-Frame-Generierung. Benötigt die Dateien von NVIDIA Streamline (sl.interposer.dll und ihre Plugins) im Ordner streamline.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.perf_overlay.about": "Zeigt die Leistungsanzeige ab dem Start; F9 blendet sie weiterhin ein oder aus.",
     "look.start.perf_overlay.label": "Leistungsanzeige beim Start (F9)",
