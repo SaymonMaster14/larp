@@ -4138,6 +4138,10 @@ impl State {
         // One sample of the switches for the whole bind (the operation's,
         // inside one that sampled them, [`State::mode_pinned`]).
         let mode = if self.mode_pinned { self.mode } else { self.sample_modes() };
+        // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
+        // to this list while binding this draw/dispatch (zero TLS traffic when off).
+        let _memo = crate::descriptor::host::copy_memo()
+            .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -4589,7 +4593,7 @@ impl State {
     ) -> Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
+            let s = crate::descriptor::host::find_in_list(a, 1)?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
                 once!("root UAV: of a buffer whose host copy shaders cannot write");
