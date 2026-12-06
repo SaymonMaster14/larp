@@ -13521,11 +13521,11 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 4;
+const BUFFERS: u32 = 3;
 
-/// The swap chain's back buffers: `LARP_SWAP_BUFFERS` (2..=8, default 4 so
-/// NGX/FSR frame generation 2x/3x/4x does not stall `Present()` waiting for a
-/// flip-discard back buffer), or Streamline's own count when active.
+/// The swap chain's back buffers: `LARP_SWAP_BUFFERS` (2..=8, default 3 so
+/// NGX/FSR frame generation 2x/3x/4x does not stall `Present()` while keeping
+/// swap-chain queue latency low), or Streamline's own count when active.
 fn buffers() -> u32 {
     if crate::slfg::ready() {
         return crate::slfg::buffers();
@@ -14366,24 +14366,58 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LARP_NO_TEARING")
-                .ok()
+            let no_tearing_env = std::env::var("LARP_NO_TEARING").ok();
+            let no_tearing = no_tearing_env
+                .as_deref()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
-            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
-            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
+            let force_tearing = no_tearing_env
+                .as_deref()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+            // Only disable ALLOW_TEARING automatically for oversized swap chains on
+            // high-refresh (>= 144 Hz) DSC displays (e.g. 3840x2160 on 2560x1440@240Hz)
+            // to prevent No Signal on Alt+Enter. Standard 60-120 Hz monitors keep
+            // ALLOW_TEARING so supersampled 1080p on 900p/768p does not fall back to
+            // DWM Composed Flip + VSync lag.
             let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
+                use windows::Win32::Graphics::Gdi::{
+                    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+                    MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+                };
+                let mut mi = MONITORINFOEXW::default();
+                mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+                if GetMonitorInfoW(
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                    std::ptr::addr_of_mut!(mi.monitorInfo),
+                )
+                .as_bool()
+                {
+                    let mut dm = DEVMODEW {
+                        dmSize: size_of::<DEVMODEW>() as u16,
+                        ..Default::default()
+                    };
+                    let (mw, mh, hz) = if EnumDisplaySettingsW(
+                        windows::core::PCWSTR(mi.szDevice.as_ptr()),
+                        ENUM_CURRENT_SETTINGS,
+                        &mut dm,
+                    )
+                    .as_bool()
+                    {
+                        (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency)
+                    } else {
+                        let w = (mi.monitorInfo.rcMonitor.right - mi.monitorInfo.rcMonitor.left).max(0) as u32;
+                        let h = (mi.monitorInfo.rcMonitor.bottom - mi.monitorInfo.rcMonitor.top).max(0) as u32;
+                        (w, h, 60)
+                    };
+                    (width > mw || height > mh) && hz >= 144
                 } else {
                     false
                 }
             };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            OVERSIZED_SWAPCHAIN.store(oversized && !force_tearing, Ordering::Relaxed);
+            TEARING.store(
+                !no_tearing && (force_tearing || !oversized) && asked.is_ok() && tearing.as_bool(),
+                Ordering::Relaxed,
+            );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
