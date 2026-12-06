@@ -1174,6 +1174,58 @@ impl AudioMixUnlock {
     }
 }
 
+/// Runs `aud_engine_update_q` (`title+0x6D_8DA0`) directly on the title's
+/// real-time audio thread (`title+0x1E9_5040`) instead of dispatching it onto
+/// the shared job worker pool (`title+0x50F_6BB0`) and sleeping/waiting on
+/// priority-2 workers (`title+0x43A_E230`).
+///
+/// The title's audio step helper (`title+0x43A_E230`, called only from the
+/// audio thread) already contains the inline fallback at `title+0x43A_E2EF`
+/// (`mov rcx, rsi; call aud_engine_update_q`). Under heavy CPU/draw load the
+/// 13 priority-2 job workers stall the dispatched audio job past the
+/// `ISpatialAudioClient` buffer window (priority inversion: `TIME_CRITICAL`
+/// audio thread blocked in `WaitForSingleObject` on a priority-2 job worker),
+/// producing crackling and audio freezes whenever FPS drops. Turning the
+/// inline-flag branch at `rva` (`jne +0x43AE2EF`) into an unconditional
+/// `jmp +0x43AE2EF; nop` eliminates that inversion; hooking `audio_thread`
+/// at startup also registers MMCSS `"Pro Audio"` on it.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioInlineUpdate {
+    /// Offset of `jne rel32` to `inline_target` in `title+0x43A_E230`.
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    /// Offset of the function's existing inline `aud_engine_update_q` call.
+    pub inline_target: usize,
+    /// Entry of the title's audio thread (`title+0x1E9_5040`), hooked once at
+    /// thread start to elevate it via MMCSS `"Pro Audio"`.
+    pub audio_thread: Function,
+    /// Entry of the title's SpatialAudio output thread (`title+0x43A_DC40`),
+    /// hooked once at thread start to elevate it via MMCSS `"Pro Audio"`.
+    pub output_thread: Function,
+    /// Offset of `mov dword ptr [rcx + 0xe10], 4` (`ring_blocks = 4`, 21.33 ms),
+    /// which sets the per-channel ring size and pre-fill count for Windows
+    /// SpatialAudio (`1920 B` = 10 ms period).
+    pub ring_blocks_rva: usize,
+    pub ring_blocks_bytes: [u8; 10],
+}
+
+impl AudioInlineUpdate {
+    /// Unconditional `jmp rel32; nop` to [`Self::inline_target`].
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.inline_target as i64 - (self.rva as i64 + 5)).ok()?;
+        let mut code = [0xE9, 0, 0, 0, 0, 0x90];
+        code[1..5].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
+
+    /// Rewrites `mov dword ptr [rcx + 0xe10], 4` to store `blocks`.
+    pub fn patched_ring_blocks(&self, blocks: u32) -> [u8; 10] {
+        let mut code = self.ring_blocks_bytes;
+        code[6..10].copy_from_slice(&blocks.to_le_bytes());
+        code
+    }
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1256,6 +1308,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub audio_inline_update: Option<AudioInlineUpdate>,
     pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1955,6 +2008,27 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    audio_inline_update: Some(AudioInlineUpdate {
+        // jne title+0x43A_E2EF (after `cmp byte ptr [rsi+1554h], 0`).
+        rva: 0x43A_E246,
+        bytes: [0x0F, 0x85, 0xA3, 0x00, 0x00, 0x00],
+        inline_target: 0x43A_E2EF,
+        // push r15, r14, r13, r12.
+        audio_thread: Function {
+            rva: 0x1E9_5040,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        // push r15, r14, r12, rsi, rdi, rbp, rbx.
+        output_thread: Function {
+            rva: 0x43A_DC40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        // mov dword ptr [rcx + 0xe10], 4
+        ring_blocks_rva: 0x1E7_F5BD,
+        ring_blocks_bytes: [0xC7, 0x81, 0x10, 0x0E, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00],
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2025,5 +2099,28 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn the_audio_inline_update_jumps_to_inline_call() {
+        for h in HOOKS {
+            let Some(p) = h.audio_inline_update else { continue };
+            let old_rel = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x85], "a jne rel32");
+            assert_eq!(p.rva as i64 + 6 + old_rel, p.inline_target as i64);
+            let new = p.patched().expect("in reach");
+            assert_eq!(new[0], 0xE9);
+            assert_eq!(new[5], 0x90);
+            let new_rel = i32::from_le_bytes(new[1..5].try_into().unwrap()) as i64;
+            assert_eq!(p.rva as i64 + 5 + new_rel, p.inline_target as i64);
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_inline_update)
+            .expect("the build's entry");
+        assert_eq!(p.patched(), Some([0xE9, 0xA4, 0x00, 0x00, 0x00, 0x90]));
+        assert_eq!(
+            p.patched_ring_blocks(8),
+            [0xC7, 0x81, 0x10, 0x0E, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00]
+        );
     }
 }

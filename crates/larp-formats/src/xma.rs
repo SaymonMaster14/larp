@@ -75,6 +75,15 @@ pub struct Frame {
     pub next: Option<usize>,
 }
 
+/// Metadata for a frame gathered into a caller-owned buffer by
+/// [`read_frame_into`].
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMeta {
+    pub bits: usize,
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// Bit positions in a buffer of packets, skipping each packet's header and
 /// the packets of other streams.
 struct Cursor<'a> {
@@ -141,12 +150,29 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
+    Some(Frame {
+        data: out,
+        bits: meta.bits,
+        start: meta.start,
+        next: meta.next,
+    })
+}
+
+/// Reads the frame starting at bit `start` into `out`, reusing its allocation
+/// across frames on the hot XMA decoding path.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    out.clear();
+    let bytes = bits.div_ceil(8);
+    if out.capacity() < bytes {
+        out.reserve(bytes);
+    }
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -185,12 +211,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    Some(FrameMeta { bits, start, next })
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,

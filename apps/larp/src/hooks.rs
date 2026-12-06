@@ -103,6 +103,107 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Entered once at `title+0x1E9_5040` (the title's audio thread): elevates the
+/// thread via MMCSS `"Pro Audio"` so the audio loop and its inline mixer never
+/// get preempted by render/job workers.
+unsafe extern "C" fn audio_thread_boost(_regs: *mut larp_loader::callhook::Regs) {
+    larp_hle::modules::audio::boost_audio_thread("title audio thread");
+}
+
+/// Entered once at `title+0x43A_DC40` (the title's SpatialAudio output thread):
+/// elevates it via MMCSS `"Pro Audio"` so the 10 ms Windows SpatialAudio feed
+/// is never preempted by GPU/render/job workers.
+unsafe extern "C" fn audio_output_thread_boost(_regs: *mut larp_loader::callhook::Regs) {
+    larp_hle::modules::audio::boost_audio_thread("title spatial output thread");
+}
+
+/// Forces `title+0x43A_E230` to run `aud_engine_update_q` (`title+0x6D_8DA0`)
+/// directly on the title's real-time audio thread instead of dispatching it to
+/// the shared priority-2 job worker pool, boosts both the audio mixer and
+/// SpatialAudio output threads via MMCSS `"Pro Audio"`, and widens the output
+/// ring buffer (`LARP_AUDIO_RING_BLOCKS`, default 8 blocks = 42.67 ms vs stock
+/// 4 blocks = 21.33 ms, which leaves only 1.33-6.67 ms of margin against
+/// Windows' 10 ms SpatialAudio period).
+pub fn audio_inline_update(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_inline_update.as_ref()) else {
+        return;
+    };
+
+    // Enlarge the SpatialAudio output ring buffer from 4 blocks (21.33 ms) to
+    // 8 blocks (42.67 ms) by default so Windows' 1920 B (10 ms) periods never
+    // underrun the ring. Set `LARP_AUDIO_RING_BLOCKS=4` to keep the stock size.
+    let ring_blocks = std::env::var("LARP_AUDIO_RING_BLOCKS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(8, |n| n.clamp(4, 16));
+    if ring_blocks != 4 {
+        let patched = p.patched_ring_blocks(ring_blocks);
+        // SAFETY: exact verified retail build at `base`, before title threads start.
+        match unsafe { larp_loader::patch(base + p.ring_blocks_rva, &p.ring_blocks_bytes, &patched) } {
+            Ok(()) => tracing::info!(
+                blocks = ring_blocks,
+                ms = (ring_blocks as f32) * (256.0 / 48.0),
+                "hook: audio output ring enlarged (LARP_AUDIO_RING_BLOCKS)"
+            ),
+            Err(e) => tracing::warn!(
+                "hook: audio ring blocks at title+{:#x} not patched: {e}",
+                p.ring_blocks_rva
+            ),
+        }
+    }
+
+    // Boost the SpatialAudio output thread (`title+0x43A_DC40`) regardless of inline toggle.
+    let out_f = &p.output_thread;
+    // SAFETY: exact build, plain register-push prologue, before title threads start.
+    let output_boosted = match unsafe {
+        larp_loader::callhook::hook_entry(base + out_f.rva, out_f.entry, audio_output_thread_boost)
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                "hook: spatial output thread MMCSS boost at title+{:#x} not placed: {e}",
+                out_f.rva
+            );
+            false
+        }
+    };
+
+    if let Ok(v) = std::env::var("LARP_AUDIO_INLINE_UPDATE")
+        && matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    {
+        tracing::info!(
+            output_mmcss_hook = output_boosted,
+            "hook: audio inline update disabled (LARP_AUDIO_INLINE_UPDATE=0)"
+        );
+        return;
+    }
+    let f = &p.audio_thread;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title thread runs yet; the prologue is four plain pushes.
+    let boosted = match unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, audio_thread_boost) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("hook: audio thread MMCSS boost at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    };
+    let Some(new) = p.patched() else {
+        tracing::warn!("hook: audio inline update not patched: inline target out of jump reach");
+        return;
+    };
+    // SAFETY: as above; `jne rel32` becomes `jmp rel32; nop` to the exact same
+    // inline `aud_engine_update_q` path inside the same function.
+    match unsafe { larp_loader::patch(base + p.rva, &p.bytes, &new) } {
+        Ok(()) => tracing::info!(
+            mmcss_hook = boosted,
+            output_mmcss_hook = output_boosted,
+            ring_blocks,
+            "hook: audio update runs inline on the title's audio thread (LARP_AUDIO_INLINE_UPDATE=1)"
+        ),
+        Err(e) => tracing::warn!("hook: audio inline update at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes

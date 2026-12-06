@@ -19,7 +19,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -75,13 +76,21 @@ struct Heap {
     sizes: [u32; 2],
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
+static HEAP: RwLock<Heap> = RwLock::new(Heap {
     blocks: BTreeMap::new(),
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
     sizes: [0; 2],
 });
+
+fn heap_read() -> RwLockReadGuard<'static, Heap> {
+    HEAP.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn heap_write() -> RwLockWriteGuard<'static, Heap> {
+    HEAP.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
@@ -151,27 +160,37 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
-    let fit = Layout::from_size_align(size.max(1), align.max(16))
-        .ok()
-        .and_then(|layout| {
-            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-            Some((layout, apu))
-        });
-    let Some((layout, apu)) = fit else {
+    let Ok(layout) = Layout::from_size_align(size.max(1), align.max(16)) else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
-    // SAFETY: non-zero size.
+    let Ok(apu_size) = u32::try_from(layout.size()) else {
+        return Err(HeapRefusal::NoDeviceRange { size, align });
+    };
+    let Ok(apu_align) = u32::try_from(align) else {
+        return Err(HeapRefusal::NoDeviceRange { size, align });
+    };
+    // Allocate and zero OUTSIDE the HEAP write lock so OS commits / page faults
+    // never stall concurrent XMA decoders calling `heap_bytes`.
+    // SAFETY: non-zero size (`size.max(1)`).
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout, non_cached });
-    heap.by_apu.insert(apu, ptr as usize);
+    let apu = {
+        let mut heap = heap_write();
+        let Some(apu) = heap.take(apu_size, apu_align) else {
+            drop(heap);
+            // SAFETY: just allocated with `layout`.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+            return Err(HeapRefusal::NoDeviceRange { size, align });
+        };
+        heap.blocks
+            .insert(ptr as usize, Block { size, apu, layout, non_cached });
+        heap.by_apu.insert(apu, ptr as usize);
+        apu
+    };
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -181,7 +200,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
         return;
     };
@@ -202,7 +221,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -219,7 +238,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -230,7 +249,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -240,7 +259,7 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     (offset + len <= heap.blocks[&host].size)
@@ -304,7 +323,7 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     if state.is_null() {
         return E_INVALIDARG;
     }
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     if !heap.created {
         return NOT_ALLOCATED;
     }
@@ -389,6 +408,9 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+    xma.active_bits = (0..(counts[4] as usize).div_ceil(64))
+        .map(|_| AtomicU64::new(0))
+        .collect();
     S_OK
 }
 
@@ -505,6 +527,8 @@ struct Voice {
     pcm: VecDeque<i16>,
     /// Persistent scratch buffer reused across decoded frames and flushes.
     scratch: Vec<i16>,
+    /// Persistent compressed-frame byte buffer reused across `xma::read_frame_into`.
+    frame_buf: Vec<u8>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -552,13 +576,32 @@ struct Xma {
     array: usize,
     /// One entry per context, with separate decoding and ring locks.
     slots: Vec<Slot>,
+    /// Atomic bitmap of enabled slots so `pump_shard` skips idle slots without locking.
+    active_bits: Vec<AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         slots: Vec::new(),
+        active_bits: Vec::new(),
     };
+
+    #[inline]
+    fn mark_active(&self, index: u32) {
+        let word = (index as usize) >> 6;
+        if let Some(bits) = self.active_bits.get(word) {
+            bits.fetch_or(1u64 << (index & 63), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn mark_inactive(&self, index: u32) {
+        let word = (index as usize) >> 6;
+        if let Some(bits) = self.active_bits.get(word) {
+            bits.fetch_and(!(1u64 << (index & 63)), Ordering::Release);
+        }
+    }
 }
 
 /// Written only when the context arrays are allocated or released.
@@ -705,6 +748,7 @@ impl Xma {
             decoder,
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
+            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -716,8 +760,9 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        self.mark_active(index);
         drop(voice);
-        wake_decoder();
+        wake_decoder(Some(index));
     }
 
     fn disable(&self, index: u32) {
@@ -728,7 +773,9 @@ impl Xma {
         let (voice, taken, words) = {
             let mut voice = lock(&slot.voice);
             let ring = lock(&slot.ring);
-            (voice.take(), *ring, context.snapshot(&ring))
+            let taken = voice.take();
+            self.mark_inactive(index);
+            (taken, *ring, context.snapshot(&ring))
         };
         let Some(voice) = voice else {
             return;
@@ -770,15 +817,37 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        wake_decoder(Some(index));
     }
 
-    /// Fill enabled contexts one block per round, releasing the voice's
-    /// lock between blocks. Reuse the worker's list between passes.
+    /// Fill all enabled contexts one block per round.
+    #[cfg(test)]
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_shard(0, 1, busy);
+    }
+
+    /// Fill enabled contexts owned by `shard` (out of `shards`, partitioned by
+    /// `index % shards == shard`) one block per round, releasing each voice's
+    /// lock between blocks. Disjoint shards never contend on any per-slot lock.
+    fn pump_shard(&self, shard: usize, shards: usize, busy: &mut Vec<u32>) {
         let start = Instant::now();
         busy.clear();
-        busy.extend(0..self.slots.len() as u32);
+        if self.active_bits.is_empty() {
+            busy.extend((0..self.slots.len() as u32).filter(|&i| (i as usize) % shards == shard));
+        } else {
+            for (word_idx, word) in self.active_bits.iter().enumerate() {
+                let mut bits = word.load(Ordering::Acquire);
+                let base = (word_idx * 64) as u32;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let idx = base + tz;
+                    if (idx as usize) < self.slots.len() && (idx as usize) % shards == shard {
+                        busy.push(idx);
+                    }
+                }
+            }
+        }
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -798,7 +867,7 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            tracing::debug!(shard, active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
 }
@@ -903,7 +972,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -911,13 +980,13 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
     voice.scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
+    if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.frame_buf[..voice.frame_buf.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
@@ -1032,43 +1101,156 @@ fn voice_log(xma: &Xma) {
     }
 }
 
-/// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: highest = 2, above GPU helper
-/// threads at `LARP_HELPER_PRIORITY=1`). Under heavy CPU recording/submission
-/// load, sharing priority 1 with ten-odd GPU helper threads still starved the
-/// XMA decoder and caused choppy audio. A user who prefers another level sets
-/// `LARP_XMA_PRIORITY`.
-fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(2, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-            std::thread::Builder::new()
-                .name("larp XMA decoder".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                    }
-                    let mut busy = Vec::new();
-                    loop {
-                        #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        xma().pump(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+/// Elevates the calling thread to Windows MMCSS `"Pro Audio"` (base priority
+/// ~24-26, above the title's `TIME_CRITICAL` threads at 15 and its 13 job
+/// workers at 10), falling back to `THREAD_PRIORITY_TIME_CRITICAL` (15) if
+/// `avrt.dll` is unavailable.
+#[cfg(windows)]
+pub fn boost_audio_thread(label: &str) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+
+    const TIME_CRITICAL: i32 = 15;
+    const AVRT_PRIORITY_HIGH: i32 = 1;
+    type AvSetMmThreadCharacteristicsWFn =
+        unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
+    type AvSetMmThreadPriorityFn = unsafe extern "system" fn(HANDLE, i32) -> i32;
+
+    let mut mmcss_ok = false;
+    // SAFETY: System32 `avrt.dll` and documented MMCSS entry points. The task
+    // handle is intentionally kept alive for the lifetime of this thread.
+    unsafe {
+        let avrt = LoadLibraryExA(
+            c"avrt.dll".as_ptr().cast(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if !avrt.is_null()
+            && let Some(set_char) =
+                GetProcAddress(avrt, c"AvSetMmThreadCharacteristicsW".as_ptr().cast())
+        {
+            let set_char: AvSetMmThreadCharacteristicsWFn = std::mem::transmute(set_char);
+            const PRO_AUDIO: [u16; 10] = [
+                b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16,
+                b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+            ];
+            let mut task_index = 0u32;
+            let task = set_char(PRO_AUDIO.as_ptr(), &mut task_index);
+            if !task.is_null() {
+                mmcss_ok = true;
+                if let Some(set_pri) =
+                    GetProcAddress(avrt, c"AvSetMmThreadPriority".as_ptr().cast())
+                {
+                    let set_pri: AvSetMmThreadPriorityFn = std::mem::transmute(set_pri);
+                    let _ = set_pri(task, AVRT_PRIORITY_HIGH);
+                }
+            }
+        }
+        if !mmcss_ok {
+            let _ = SetThreadPriority(GetCurrentThread(), TIME_CRITICAL);
+        }
+    }
+    tracing::info!(
+        thread = label,
+        mmcss = mmcss_ok,
+        fallback_priority = if mmcss_ok { 0 } else { TIME_CRITICAL },
+        "audio: real-time thread priority configured"
+    );
+    mmcss_ok
+}
+
+#[cfg(not(windows))]
+pub fn boost_audio_thread(_label: &str) -> bool {
+    false
+}
+
+/// Starts the XMA decoding workers on the first enabled voice, and wakes the
+/// worker that owns `slot` (or all workers if `None`).
+///
+/// Environment toggles:
+/// - `LARP_XMA_WORKERS=<1..4>`: worker count (default: `2` on >= 8 logical CPUs,
+///   else `1`). Slots are partitioned cleanly by `index % workers`.
+/// - `LARP_XMA_PRIORITY=<-2..2|15|pro-audio>`: thread priority (default:
+///   Windows MMCSS `"Pro Audio"` with `TIME_CRITICAL` = 15 fallback, above the
+///   title's 13 job workers at priority 2 and GPU helpers).
+fn wake_decoder(slot: Option<u32>) {
+    static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+    let workers = DECODERS.get_or_init(|| {
+        let default_workers = std::thread::available_parallelism()
+            .map(|n| if n.get() >= 8 { 2 } else { 1 })
+            .unwrap_or(1);
+        let count = std::env::var("LARP_XMA_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default_workers, |n| n.clamp(1, 4));
+        let explicit_priority = std::env::var("LARP_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| {
+                let s = v.trim();
+                if s.eq_ignore_ascii_case("pro-audio") || s.eq_ignore_ascii_case("realtime") {
+                    None
+                } else {
+                    s.parse::<i32>()
+                        .ok()
+                        .map(|p| if p >= 15 { 15 } else { p.clamp(-2, 2) })
+                }
+            });
+        tracing::info!(
+            workers = count,
+            priority = ?explicit_priority,
+            "XMA decoder: starting workers (LARP_XMA_WORKERS / LARP_XMA_PRIORITY)"
+        );
+        (0..count)
+            .map(|shard| {
+                let name = if count == 1 {
+                    "larp XMA decoder".to_owned()
+                } else {
+                    format!("larp XMA decoder {shard}")
+                };
+                let label = name.clone();
+                std::thread::Builder::new()
+                    .name(name)
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        match explicit_priority {
+                            Some(0) => {}
+                            Some(p) => {
+                                use windows_sys::Win32::System::Threading::{
+                                    GetCurrentThread, SetThreadPriority,
+                                };
+                                // SAFETY: this thread's own priority.
+                                unsafe { SetThreadPriority(GetCurrentThread(), p) };
+                            }
+                            None => {
+                                boost_audio_thread(&label);
+                            }
+                        }
+                        let mut busy = Vec::new();
+                        loop {
+                            #[cfg(feature = "diagnostics")]
+                            if shard == 0 {
+                                voice_log(&xma());
+                            }
+                            xma().pump_shard(shard, count, &mut busy);
+                            // A 256-byte stereo output block lasts 1.33 ms at 48 kHz.
+                            std::thread::park_timeout(std::time::Duration::from_millis(1));
+                        }
+                    })
+                    .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+            })
+            .collect()
+    });
+    match slot {
+        Some(index) if !workers.is_empty() => workers[(index as usize) % workers.len()].unpark(),
+        _ => {
+            for w in workers {
+                w.unpark();
+            }
+        }
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1402,7 +1584,7 @@ mod tests {
         assert_eq!(ApuAlloc(&mut c, &mut apu_c, 0x800, 0x800, 1), S_OK);
         // The freed range is free again, whichever part `c` took.
         assert!(
-            lock(&HEAP)
+            heap_read()
                 .free
                 .iter()
                 .any(|(&s, &e)| s <= apu_a + 0x800 && apu_a + 0x1000 <= e)
@@ -1491,6 +1673,7 @@ mod tests {
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
             slots: vec![Slot { voice: Mutex::new(Some(voice)), ring: Mutex::new(Taken::default()) }],
+            active_bits: vec![AtomicU64::new(1)],
         });
         let context = state.context(0).unwrap();
         context.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
@@ -1529,7 +1712,11 @@ mod tests {
     fn xma_snapshot_keeps_format_and_merges_only_changed_fields() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::default()],
+            active_bits: Vec::new(),
+        };
         let context = state.context(0).unwrap();
         context.set(0, 2 | 1 << 20 | 4 << 22 | 3 << 27);
         // Input 1 size, loop end/start skips, initial skip, 48 kHz stereo;
@@ -1565,7 +1752,11 @@ mod tests {
     fn xma_publication_uses_the_live_read_position() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::default()],
+            active_bits: Vec::new(),
+        };
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22 | 3 << 27);
         context.set(1, 1 << 31);
@@ -1593,6 +1784,7 @@ mod tests {
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
             slots: vec![Slot::default()],
+            active_bits: Vec::new(),
         });
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22);
@@ -1619,6 +1811,7 @@ mod tests {
             decoder: None,
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: true,
             trace: Trace {
@@ -1642,6 +1835,7 @@ mod tests {
                 voice: Mutex::new(Some(queued_voice(4))),
                 ring: Mutex::new(Taken::default()),
             }).collect(),
+            active_bits: vec![AtomicU64::new(0b11)],
         });
         let mut outputs = Vec::new();
         for i in 0..2 {
@@ -1965,6 +2159,7 @@ mod tests {
             decoder: None,
             pcm: VecDeque::new(),
             scratch: Vec::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2036,6 +2231,7 @@ mod tests {
             decoder: None,
             pcm: VecDeque::new(),
             scratch: Vec::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2153,6 +2349,43 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn xma_sharded_pump_covers_disjoint_voices_without_interference() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut words = [0u32; 64];
+        let state = std::sync::Arc::new(Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: (0..4)
+                .map(|_| Slot {
+                    voice: Mutex::new(Some(queued_voice(2))),
+                    ring: Mutex::new(Taken::default()),
+                })
+                .collect(),
+            active_bits: vec![AtomicU64::new(0b1111)],
+        });
+        let mut outputs = Vec::new();
+        for i in 0..4u32 {
+            let (mut output, mut apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+            outputs.push(output);
+            let context = state.context(i).unwrap();
+            context.set(0, 4 << 22);
+            context.set(1, 1 << 31);
+            context.set(7, apu);
+        }
+        let s0 = state.clone();
+        let s1 = state.clone();
+        let w0 = std::thread::spawn(move || s0.pump_shard(0, 2, &mut Vec::new()));
+        let w1 = std::thread::spawn(move || s1.pump_shard(1, 2, &mut Vec::new()));
+        w0.join().unwrap();
+        w1.join().unwrap();
+        for i in 0..4 {
+            let produced = lock(&state.slots[i].voice).as_ref().map(|v| v.trace.produced);
+            assert_eq!(produced, Some(2 * SAMPLES_PER_BLOCK), "slot {i}");
+        }
+        outputs.into_iter().for_each(|p| ApuFree(p));
     }
 }
 
